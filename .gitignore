@@ -1,0 +1,9 @@
+/demo/target/
+/demo/gen/
+/demo/dist/
+/demo/src/kit/
+/demo/web/kit/
+/demo/*.icns
+/demo/icon.png
+/demo/*.app/
+.DS_Store

@@ -1,0 +1,31 @@
+:root {
+  color-scheme: light dark;
+  --kit-paper: #f7f7f5;
+  --kit-ink: #181817;
+  --kit-gold: #c7a96b;
+  --kit-bg: light-dark(var(--kit-paper), #0c0d0c);
+  --kit-text: light-dark(var(--kit-ink), #f2efe9);
+  --kit-card: light-dark(#ffffff, #141514);
+  --kit-subtle: light-dark(#f3f3f0, #111211);
+  --kit-soft: light-dark(#efefec, #1c1e1c);
+  --kit-track: light-dark(#f3f3f0, #0e0f0e);
+  --kit-elevated: light-dark(#ffffff, #242623);
+  --kit-border: light-dark(#e4e4df, #252724);
+  --kit-edge: light-dark(#d2d2cb, #373934);
+  --kit-muted: light-dark(#6c6c67, #969289);
+  --kit-faint: light-dark(#73736d, #8a877e);
+  --kit-good: light-dark(#059669, #10b981);
+  --kit-warn: light-dark(#d97706, #e0a952);
+  --kit-bad: light-dark(#c43b3b, #e06c6c);
+  --kit-win-close: #c42b1c;
+  --kit-title-height: 52px;
+  --kit-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --kit-dur: 140ms;
+  --kit-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+@media (prefers-reduced-motion: reduce) {
+  :root { --kit-dur: 0ms; }
+}
+.kit-value { font-variant-numeric: tabular-nums; }

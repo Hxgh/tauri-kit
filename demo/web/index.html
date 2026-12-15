@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>应用基座</title>
+  <link rel="stylesheet" href="kit/theme.css">
+  <link rel="stylesheet" href="kit/layout.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="kit-bar" id="topbar" data-tauri-drag-region>
+    <div class="kit-brand" data-tauri-drag-region>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="4" y="4" width="16" height="4" rx="1"/>
+        <rect x="4" y="10.5" width="7" height="9.5" rx="1"/>
+        <rect x="13" y="10.5" width="7" height="4" rx="1"/>
+        <rect x="13" y="16" width="7" height="4" rx="1"/>
+      </svg>
+      <strong id="appTitle">应用基座</strong>
+    </div>
+
+    <div class="kit-toolbar">
+      <button id="updateTrigger" class="kit-icon-btn kit-update-btn" type="button" aria-label="检查更新">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M8 2.75v7.5"/>
+          <path d="m4.75 7.25 3.25 3.25 3.25-3.25"/>
+          <path d="M3.25 13h9.5"/>
+        </svg>
+        <svg id="updateRingSvg" class="kit-update-ring" viewBox="0 0 28 28" aria-hidden="true" hidden>
+          <circle class="kit-update-ring-track" cx="14" cy="14" r="12"/>
+          <circle id="updateRingFill" class="kit-update-ring-fill" cx="14" cy="14" r="12" stroke-dasharray="75.398" stroke-dashoffset="75.398"/>
+        </svg>
+        <span id="updateDot" class="kit-update-dot" hidden></span>
+      </button>
+
+      <button id="themeTool" class="kit-icon-btn" type="button" aria-expanded="false" aria-label="外观">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="8" cy="8" r="3"/>
+          <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35 3.6 12.4"/>
+        </svg>
+      </button>
+
+      <button id="langTool" class="kit-icon-btn" type="button" aria-expanded="false" aria-label="语言">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.75"/>
+          <path d="M2.5 8h11M8 2.25c1.65 1.65 1.65 9.85 0 11.5M8 2.25c-1.65 1.65-1.65 9.85 0 11.5"/>
+        </svg>
+      </button>
+
+      <button id="open" class="kit-icon-btn" type="button" aria-label="设置">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="8" cy="8" r="2.2"/>
+          <path d="M13.2 8a5.2 5.2 0 0 0-.08-.9l1.35-1.05-1.2-2.08-1.6.48a5.3 5.3 0 0 0-1.54-.9L9.8 1.9H6.2l-.33 1.65c-.55.22-1.07.52-1.54.9l-1.6-.48-1.2 2.08L2.88 7.1A5.2 5.2 0 0 0 2.8 8c0 .3.03.6.08.9l-1.35 1.05 1.2 2.08 1.6-.48c.47.38.99.68 1.54.9l.33 1.65h3.6l.33-1.65c.55-.22 1.07-.52 1.54-.9l1.6.48 1.2-2.08L13.12 8.9c.05-.3.08-.6.08-.9Z"/>
+        </svg>
+      </button>
+    </div>
+
+    <div class="kit-win-controls" data-win-controls hidden>
+      <button class="kit-win-btn" type="button" data-win-min aria-label="最小化">
+        <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5h7"/></svg>
+      </button>
+      <button class="kit-win-btn" type="button" data-win-max aria-label="最大化">
+        <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 1.5h7v7h-7z"/></svg>
+      </button>
+      <button class="kit-win-btn kit-win-close" type="button" data-win-close aria-label="关闭">
+        <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 2l6 6M8 2L2 8"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="kit-menu" id="colors" hidden>
+    <span data-t="theme"></span>
+    <button type="button" data-theme="system" data-t="system"></button>
+    <button type="button" data-theme="light" data-t="light"></button>
+    <button type="button" data-theme="dark" data-t="dark"></button>
+  </div>
+
+  <div class="kit-menu" id="languages" hidden>
+    <span data-t="language"></span>
+    <button type="button" data-lang="system" data-t="system"></button>
+    <button type="button" data-lang="zh-CN">简体中文</button>
+    <button type="button" data-lang="en">English</button>
+  </div>
+
+  <main class="workspace">
+    <section class="hero-card">
+      <div class="hero-meta">
+        <div class="hero-title-line">
+          <h1 id="heroTitle" data-t="heroTitle"></h1>
+          <span class="kit-badge" id="versionPill">v0.1.0</span>
+        </div>
+        <p id="heroSub" data-t="heroSub"></p>
+      </div>
+      <div class="hero-actions">
+        <button id="openMain" class="kit-btn primary" type="button" data-t="openSettings"></button>
+        <button id="check" class="kit-btn" type="button" data-t="check"></button>
+      </div>
+    </section>
+
+    <section class="status-grid" aria-label="Overview">
+      <article class="status-card">
+        <header>
+          <span class="card-label" data-t="window"></span>
+          <span class="kit-badge" id="platformBadge">macOS</span>
+        </header>
+        <div class="card-main">
+          <strong class="card-value mono kit-value" id="size">860 × 682</strong>
+          <span class="card-hint" id="sizeHint"></span>
+        </div>
+        <footer>
+          <button id="resize" class="kit-btn" type="button" data-t="reset"></button>
+        </footer>
+      </article>
+
+      <article class="status-card">
+        <header>
+          <span class="card-label" data-t="shortcut"></span>
+          <span class="kit-badge" id="shortcutBadge"></span>
+        </header>
+        <div class="card-main">
+          <div class="keycap-preview" id="heroShortcutCaps"></div>
+          <span class="card-hint" id="heroShortcutHint"></span>
+        </div>
+        <footer>
+          <button id="editShortcutJump" class="kit-btn" type="button" data-t="configureShortcut"></button>
+        </footer>
+      </article>
+
+      <article class="status-card">
+        <header>
+          <span class="card-label" data-t="lifecycleCardTitle"></span>
+          <span class="kit-badge" id="trayBadge"></span>
+        </header>
+        <div class="card-main">
+          <strong class="card-value" id="closeModeVal"></strong>
+          <span class="card-hint" id="loginVal"></span>
+        </div>
+        <footer>
+          <button id="editLifecycleJump" class="kit-btn" type="button" data-t="configureWindow"></button>
+        </footer>
+      </article>
+
+      <article class="status-card">
+        <header>
+          <span class="card-label" data-t="update"></span>
+          <span class="kit-badge" id="updateBadge"></span>
+        </header>
+        <div class="card-main">
+          <strong class="card-value" id="updateHeadline"></strong>
+          <span class="card-hint kit-value" id="last"></span>
+        </div>
+        <footer>
+          <button id="openUpdateFromCard" class="kit-btn" type="button" data-t="viewUpdate"></button>
+        </footer>
+      </article>
+    </section>
+  </main>
+
+  <dialog id="panel" class="kit-dialog kit-panel" aria-labelledby="panelTitle">
+    <header>
+      <strong id="panelTitle" data-t="settingsTitle"></strong>
+      <button id="finish" type="button" data-t="done"></button>
+    </header>
+    <div class="kit-content">
+      <nav aria-label="Settings sections">
+        <button type="button" data-section="sec-general">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="2"/></svg>
+          <span data-t="general"></span>
+        </button>
+        <button type="button" data-section="sec-window">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M2 6h12"/></svg>
+          <span data-t="window"></span>
+        </button>
+        <button type="button" data-section="sec-shortcuts">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="4" width="12.5" height="8" rx="1.5"/><path d="M4.5 7h.01M7 7h.01M9.5 7h.01M11.5 7h.01M5 9.5h6"/></svg>
+          <span data-t="shortcut"></span>
+        </button>
+        <button type="button" data-section="sec-updates">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7.5"/><path d="m5 7 3 3 3-3"/><path d="M3 13h10"/></svg>
+          <span data-t="update"></span>
+        </button>
+      </nav>
+
+      <div class="kit-scroll">
+        <section id="sec-general">
+          <h2 data-t="general"></h2>
+          <div class="kit-group">
+            <div class="kit-row">
+              <div>
+                <div data-t="theme"></div>
+                <p data-t="themeDesc"></p>
+              </div>
+              <div class="kit-select">
+                <select id="themeSelect" aria-label="Theme">
+                  <option value="system" data-t="system"></option>
+                  <option value="light" data-t="light"></option>
+                  <option value="dark" data-t="dark"></option>
+                </select>
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>
+              </div>
+            </div>
+            <div class="kit-row">
+              <div>
+                <div data-t="language"></div>
+                <p data-t="languageDesc"></p>
+              </div>
+              <div class="kit-select">
+                <select id="language" aria-label="Language">
+                  <option value="system" data-t="system"></option>
+                  <option value="zh-CN">简体中文</option>
+                  <option value="en">English</option>
+                </select>
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="sec-window">
+          <h2 data-t="window"></h2>
+          <div class="kit-group">
+            <div class="kit-row">
+              <div>
+                <div data-t="closeBehavior"></div>
+                <p id="closeBehaviorDesc"></p>
+              </div>
+              <div class="kit-select">
+                <select id="traySelect" aria-label="Close behavior">
+                  <option value="tray" data-t="closeTray"></option>
+                  <option value="quit" data-t="closeQuit"></option>
+                </select>
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5 8 10l3.5-3.5"/></svg>
+              </div>
+            </div>
+            <div class="kit-row">
+              <div>
+                <div data-t="autostart"></div>
+                <p id="loginDesc"></p>
+              </div>
+              <input id="login" type="checkbox" role="switch" aria-label="Launch at login">
+            </div>
+            <div class="kit-row">
+              <div>
+                <div data-t="windowSize"></div>
+                <p class="mono kit-value" id="panelSize">860 × 682</p>
+              </div>
+              <button id="panelReset" type="button" data-t="reset"></button>
+            </div>
+          </div>
+        </section>
+
+        <section id="sec-shortcuts">
+          <h2 data-t="shortcut"></h2>
+          <div class="kit-group">
+            <div class="kit-row kit-binding">
+              <div>
+                <div data-t="globalToggle"></div>
+                <p data-t="globalToggleDesc"></p>
+              </div>
+              <div class="kit-actions" id="shortcutBox">
+                <button id="keyBtn" class="kit-recorder" type="button"></button>
+                <div class="kit-more" title="⋯">
+                  <span>⋯</span>
+                  <select id="shortcutMenu" aria-label="Shortcut options">
+                    <option value="" hidden></option>
+                    <option value="restore" data-t="restoreDefault"></option>
+                    <option value="clear" data-t="disableShortcut"></option>
+                  </select>
+                </div>
+              </div>
+              <p class="kit-status" id="shortcutStatus" hidden></p>
+            </div>
+            <div class="kit-row">
+              <div>
+                <div data-t="autoFallback"></div>
+                <p data-t="autoFallbackDesc"></p>
+              </div>
+              <input id="autoFallback" type="checkbox" role="switch" aria-label="Auto fallback shortcut">
+            </div>
+          </div>
+        </section>
+
+        <section id="sec-updates">
+          <h2 data-t="update"></h2>
+          <div class="kit-group">
+            <div class="kit-row">
+              <div>
+                <div data-t="currentVersion"></div>
+                <p class="kit-value" id="panelUpdateSub"></p>
+              </div>
+              <button id="panelCheckUpdate" type="button" data-t="check"></button>
+            </div>
+            <div class="kit-row">
+              <div>
+                <div data-t="releasesPage"></div>
+                <p class="mono">github.com/Hxgh/tauri-kit</p>
+              </div>
+              <button id="openReleasesBtn" type="button" data-t="openGithub"></button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+    <div id="panelToast" class="kit-toast" hidden></div>
+  </dialog>
+
+  <dialog id="updateModal" class="kit-dialog kit-modal" aria-labelledby="updateModalTitle">
+    <header>
+      <div class="kit-modal-head">
+        <div class="kit-modal-title-row">
+          <strong id="updateModalTitle"></strong>
+          <span class="kit-badge" id="updateModalBadge" hidden></span>
+        </div>
+        <span class="kit-modal-meta" id="updateModalMeta"></span>
+      </div>
+      <button id="updateCloseX" class="kit-btn ghost" type="button" aria-label="Close">✕</button>
+    </header>
+    <div class="kit-modal-body" id="updateModalBody"></div>
+    <footer>
+      <button id="updateReleaseLink" class="kit-btn ghost" type="button" data-t="openGithub"></button>
+      <div class="kit-modal-actions" id="updateModalActions"></div>
+    </footer>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

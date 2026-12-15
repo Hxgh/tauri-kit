@@ -1,0 +1,4 @@
+interface:
+  display_name: "Tauri Kit"
+  short_description: "按需对齐 Rust 与 Tauri 应用的公共能力并验证项目差异"
+  default_prompt: "使用 $tauri-kit 检查当前项目，按需同步适用的公共能力并验证。"
