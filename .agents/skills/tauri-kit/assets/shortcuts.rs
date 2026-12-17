@@ -122,7 +122,8 @@ pub fn parse_parts(canonical: &str) -> Option<(u8, &str)> {
     main.map(|k| (mods, k))
 }
 
-pub fn static_system_conflict(canonical: &str, is_macos: bool) -> Option<&'static str> {
+#[allow(dead_code)]
+pub fn hard_system_conflict(canonical: &str, is_macos: bool) -> Option<&'static str> {
     if is_macos {
         match canonical {
             "Ctrl+Super+Q" => Some("macOS Lock Screen"),
@@ -143,10 +144,29 @@ pub fn static_system_conflict(canonical: &str, is_macos: bool) -> Option<&'stati
             "Super+E" => Some("File Explorer"),
             "Super+R" => Some("Run Dialog"),
             "Super+I" => Some("Windows Settings"),
+            "Super+V" => Some("Clipboard History"),
+            "Alt+F4" => Some("Close window"),
             "Super+Tab" | "Alt+Tab" | "Alt+Shift+Tab" => Some("Task switcher"),
             "Ctrl+Alt+Delete" | "Ctrl+Shift+Escape" => Some("Windows Security / Task Manager"),
             _ => None,
         }
+    }
+}
+
+#[allow(dead_code)]
+pub fn static_system_conflict(canonical: &str, is_macos: bool) -> Option<&'static str> {
+    if let Some(hard) = hard_system_conflict(canonical, is_macos) {
+        return Some(hard);
+    }
+    if is_macos {
+        match canonical {
+            "Super+Space" => Some("Spotlight"),
+            "Alt+Super+Space" => Some("Finder Search"),
+            "Shift+Super+3" | "Shift+Super+4" | "Shift+Super+5" => Some("macOS Screenshot"),
+            _ => None,
+        }
+    } else {
+        None
     }
 }
 
@@ -168,6 +188,15 @@ fn canonical_key(raw: &str) -> Result<String, &'static str> {
         "ARROWDOWN" | "DOWN" | "↓" => return Ok("ArrowDown".into()),
         "ARROWLEFT" | "LEFT" | "←" => return Ok("ArrowLeft".into()),
         "ARROWRIGHT" | "RIGHT" | "→" => return Ok("ArrowRight".into()),
+        "PRINTSCREEN" | "PRTSC" => return Ok("PrintScreen".into()),
+        "NUMLOCK" => return Ok("NumLock".into()),
+        "NUMPADADD" => return Ok("NumpadAdd".into()),
+        "NUMPADSUBTRACT" => return Ok("NumpadSubtract".into()),
+        "NUMPADMULTIPLY" => return Ok("NumpadMultiply".into()),
+        "NUMPADDIVIDE" => return Ok("NumpadDivide".into()),
+        "NUMPADDECIMAL" => return Ok("NumpadDecimal".into()),
+        "NUMPADENTER" => return Ok("NumpadEnter".into()),
+        "NUMPADEQUAL" => return Ok("NumpadEqual".into()),
         "MINUS" | "-" => return Ok("-".into()),
         "EQUAL" | "=" => return Ok("=".into()),
         "BRACKETLEFT" | "[" => return Ok("[".into()),

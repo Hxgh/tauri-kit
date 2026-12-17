@@ -61,12 +61,15 @@ test("拒绝未知模块、符号链接和损坏记录", t => {
 test("Web 端偏好、国际化、快捷键录制与格式化", async t => {
   const { dest, sync } = fixture(t);
   sync(0, "apply", "settings", "i18n", "panel");
-  const { preferences } = await import(pathToFileURL(join(dest, "settings.ts")));
+  const { preferences, resolveHeaderStyle } = await import(pathToFileURL(join(dest, "settings.ts")));
   const { translator, interpolate } = await import(pathToFileURL(join(dest, "i18n.ts")));
-  const { keyboardEventToShortcut, formatShortcutParts, formatShortcutReadable, formatBytes } = await import(pathToFileURL(join(dest, "panel.ts")));
+  const { keyboardEventToShortcut, formatShortcutParts, formatShortcutReadable, formatBytes, isActionableUpdateState, getUpdatePercent, shouldRecheckUpdate, hardenDesktop, startUpdateLifecycle } = await import(pathToFileURL(join(dest, "panel.ts")));
 
   const p = preferences({ theme: "bad", scale: 999, favorite: 42 }, ["en"]);
   assert.deepEqual(p, { theme: "system", language: "system", scale: 999, favorite: 42 });
+  assert.equal(resolveHeaderStyle("compact"), "compact");
+  assert.equal(resolveHeaderStyle("other"), "standard");
+  assert.equal(resolveHeaderStyle(undefined), "standard");
   const tr = translator({ en: { save: "Save", cancel: "Cancel" }, "zh-CN": { save: "保存" } }, p.language, ["zh-Hans"], "en");
   assert.deepEqual(["save", "cancel", "x"].map(tr), ["保存", "Cancel", "x"]);
   assert.equal(interpolate("v{ver} ({n})", { ver: "1.2.0", n: 3 }), "v1.2.0 (3)");
@@ -99,10 +102,95 @@ test("Web 端偏好、国际化、快捷键录制与格式化", async t => {
 
   assert.deepEqual(formatShortcutParts("Ctrl+Alt+K", true), ["⌃", "⌥", "K"]);
   assert.deepEqual(formatShortcutParts("CommandOrControl+Shift+Numpad4", false), ["Ctrl", "Shift", "Num4"]);
+  assert.deepEqual(formatShortcutParts("Ctrl+NumpadAdd", false), ["Ctrl", "Num+"]);
+  assert.deepEqual(formatShortcutParts("Super+Home", true), ["⌘", "↖"]);
+  assert.deepEqual(
+    keyboardEventToShortcut({ code: "NumpadAdd", key: "+", ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }, false),
+    { shortcut: "Ctrl+NumpadAdd" },
+  );
   assert.equal(formatShortcutReadable("Super+K", true), "⌘ K");
   assert.equal(formatShortcutReadable("Super+K", false), "Win + K");
   assert.equal(formatBytes(1536), "2 KB");
   assert.equal(formatBytes(2.5 * 1024 * 1024), "2.5 MB");
+
+  assert.equal(isActionableUpdateState({ status: "available" }), true);
+  assert.equal(isActionableUpdateState({ status: "error", stage: "check" }), false);
+  assert.equal(isActionableUpdateState({ status: "error", stage: "download" }), true);
+  assert.equal(getUpdatePercent({ status: "downloading", downloaded: 50, total: 200 }), 25);
+  assert.equal(getUpdatePercent({ status: "paused", downloadedBytes: 1, totalBytes: 4 }), 25);
+  assert.equal(getUpdatePercent({ status: "ready" }), 100);
+  assert.equal(getUpdatePercent({ status: "downloading", downloaded: 10, total: null }), null);
+  assert.equal(shouldRecheckUpdate(0, 1000, 500), true);
+  assert.equal(shouldRecheckUpdate(800, 1000, 500), false);
+  assert.equal(shouldRecheckUpdate(500, 1000, 500), true);
+  assert.equal(typeof hardenDesktop(), "function");
+
+  // Mock DOM globals to test hardenDesktop({ allow }) and startUpdateLifecycle
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  try {
+    const winListeners = new Map();
+    const docListeners = new Map();
+    const addTo = map => (type, fn) => {
+      if (!map.has(type)) map.set(type, new Set());
+      map.get(type).add(fn);
+    };
+    const removeFrom = map => (type, fn) => map.get(type)?.delete(fn);
+    globalThis.window = {
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      addEventListener: (type, fn, opts) => {
+        addTo(winListeners)(type, fn);
+        opts?.signal?.addEventListener("abort", () => removeFrom(winListeners)(type, fn));
+      },
+      removeEventListener: removeFrom(winListeners),
+    };
+    globalThis.document = {
+      visibilityState: "visible",
+      querySelector: () => null,
+      addEventListener: (type, fn, opts) => {
+        addTo(docListeners)(type, fn);
+        opts?.signal?.addEventListener("abort", () => removeFrom(docListeners)(type, fn));
+      },
+      removeEventListener: removeFrom(docListeners),
+    };
+
+    const stopHarden = hardenDesktop({ allow: e => e.ctrlKey && e.key.toLowerCase() === "f" });
+    const dispatchKey = (props) => {
+      let prevented = !!props.defaultPrevented;
+      const ev = { ...props, defaultPrevented: prevented, preventDefault() { prevented = true; } };
+      for (const fn of winListeners.get("keydown") ?? []) fn(ev);
+      return prevented;
+    };
+    assert.equal(dispatchKey({ key: "r", ctrlKey: true, metaKey: false, altKey: false, isComposing: false }), true);
+    assert.equal(dispatchKey({ key: "f", ctrlKey: true, metaKey: false, altKey: false, isComposing: false }), false);
+    assert.equal(dispatchKey({ key: "r", ctrlKey: true, metaKey: false, altKey: false, isComposing: true }), false);
+    stopHarden();
+    assert.equal((winListeners.get("keydown")?.size ?? 0), 0);
+
+    const seen = [];
+    let checks = 0;
+    let unsubCalled = false;
+    const stopUpdates = startUpdateLifecycle({
+      startupDelayMs: 5,
+      periodicIntervalMs: 60_000,
+      getState: async () => ({ status: "idle" }),
+      check: async () => { checks += 1; return { status: "up_to_date" }; },
+      subscribe: () => () => { unsubCalled = true; },
+      onState: s => seen.push(s.status),
+    });
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(checks, 1);
+    assert.deepEqual(seen, ["up_to_date"]);
+    stopUpdates();
+    assert.equal(unsubCalled, true);
+    assert.equal((docListeners.get("visibilitychange")?.size ?? 0), 0);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+  }
 });
 
 test("独立 Rust 项目验证窗口、启动、快捷键解析与更新策略", t => {
@@ -110,10 +198,10 @@ test("独立 Rust 项目验证窗口、启动、快捷键解析与更新策略",
   sync(0, "apply", "window", "lifecycle", "shortcuts", "updater");
   writeFileSync(join(dest, "main.rs"), `
     mod window; mod lifecycle; mod shortcuts; mod updater;
-    use lifecycle::{close, Close, show_on_launch, is_valid_installed_exe, launch_agent_plist};
-    use shortcuts::{register, normalize, normalize_optional, static_system_conflict, Failure::*};
+    use lifecycle::{close, Close, show_on_launch, is_valid_installed_exe, launch_agent_plist, SingleInstance};
+    use shortcuts::{register, normalize, normalize_optional, hard_system_conflict, static_system_conflict, Failure::*};
     use std::path::Path;
-    use window::Rect;
+    use window::{Bounds, Rect, compute_restore};
     fn main() {
       let work = Rect { x: -800, y: 30, width: 800, height: 600 };
       let saved = Rect { x: 1200, y: 800, width: 900, height: 5 };
@@ -122,6 +210,14 @@ test("独立 Rust 项目验证窗口、启动、快捷键解析与更新策略",
       assert!(!window::intersects_any(Rect { x: 500, y: 30, width: 300, height: 300 }, &[work]));
       assert!(window::is_default_size(861, 681, (860, 682)));
       assert_eq!(window::center_in_work((400, 300), work), Rect { x: -600, y: 180, width: 400, height: 300 });
+      assert_eq!(
+        compute_restore(Bounds { x: Some(-100), y: Some(30), width: 300, height: 300, maximized: true }, &[work], Some(work), (200, 200)),
+        (Rect { x: -300, y: 30, width: 300, height: 300 }, true)
+      );
+      assert_eq!(
+        compute_restore(Bounds { x: Some(2000), y: Some(2000), width: 400, height: 300, maximized: false }, &[work], Some(work), (200, 200)),
+        (Rect { x: -600, y: 180, width: 400, height: 300 }, false)
+      );
 
       assert_eq!(close(false, true, true), Close::ExitUi);
       assert_eq!(close(false, false, true), Close::DestroyWindow);
@@ -137,6 +233,8 @@ test("独立 Rust 项目验证窗口、启动、快捷键解析与更新策略",
       assert!(saved_login);
       assert!(!is_valid_installed_exe(Path::new("/repo/target/debug/app")));
       assert!(is_valid_installed_exe(Path::new("/Applications/Demo.app/Contents/MacOS/demo")));
+      #[cfg(target_os = "macos")]
+      assert!(!is_valid_installed_exe(Path::new("/Applications/demo")));
       let plist = launch_agent_plist("io.test.app", "/Applications/A&B.app/Contents/MacOS/app", &["--autostart"]);
       assert!(plist.contains("A&amp;B.app"));
 
@@ -145,10 +243,17 @@ test("独立 Rust 项目验证窗口、启动、快捷键解析与更新策略",
       assert_eq!(normalize("CommandOrControl+Alt+K", true), Ok("Alt+Super+K".into()));
       assert_eq!(normalize("CommandOrControl+Alt+K", false), Ok("Ctrl+Alt+K".into()));
       assert_eq!(normalize("F19", true), Ok("F19".into()));
+      assert_eq!(normalize("NumpadAdd", false), Ok("NumpadAdd".into()));
+      assert_eq!(normalize("Ctrl+PrintScreen", false), Ok("Ctrl+PrintScreen".into()));
       assert_eq!(normalize("Esc", true), Err("escape_reserved"));
       assert_eq!(normalize_optional("   ", true), Ok(None));
+      assert!(hard_system_conflict("Super+Q", true).is_some());
+      assert!(hard_system_conflict("Super+Space", true).is_none());
       assert!(static_system_conflict("Super+Q", true).is_some());
+      assert!(static_system_conflict("Super+Space", true).is_some());
+      assert!(static_system_conflict("Shift+Super+4", true).is_some());
       assert!(static_system_conflict("Alt+Tab", false).is_some());
+      assert!(static_system_conflict("Alt+F4", false).is_some());
       assert_eq!(register("F8", None, &["F9"], |k| if k == "F8" { Err(Conflict) } else { Ok(()) }), Ok("F9"));
       assert_eq!(register("F8", Some("F9"), &[], |_| Err(Conflict)), Err(Conflict));
       assert_eq!(register("F8", None, &["F9"], |_| Err(Unavailable)), Err(Unavailable));
@@ -163,14 +268,123 @@ test("独立 Rust 项目验证窗口、启动、快捷键解析与更新策略",
       assert!(!updater::is_allowed_github_url("https://evil.example.com/a/b"));
       assert_eq!(updater::arch_match_score("App_1.0.0_x86_64.dmg", "x86_64"), Some(3));
       assert_eq!(updater::arch_match_score("App_1.0.0_x86_64.dmg", "aarch64"), None);
-      assert_eq!(updater::clean_release_notes("Hi\\n<!-- hidden -->\\n**Full Changelog**: x\\n"), "Hi");
+      assert_eq!(updater::clean_release_notes("## What's Changed\\nHi\\n<!-- hidden -->\\nCo-Authored-By: Bot <b@x.y>\\n## New Contributors\\n* @someone\\n\\n## Bug Fixes\\n- Fixed crash\\n\x60\x60\x60md\\n### Downloads\\n- inside fence\\n\x60\x60\x60\\n### Downloads\\n- macOS\\n**Full Changelog**: x\\n"), "Hi\\n\\n## Bug Fixes\\n- Fixed crash\\n\x60\x60\x60md\\n### Downloads\\n- inside fence\\n\x60\x60\x60");
+      assert!(updater::is_unsigned_asset_name("App_1.0.0_aarch64-unsigned.dmg"));
+      assert!(!updater::is_unsigned_asset_name("App_1.0.0_aarch64.dmg"));
+      assert_eq!(
+        updater::merge_release_notes(&[("v0.3.0".into(), "- Two\\n- Shared".into()), ("v0.2.0".into(), "- One\\n- Shared".into())]),
+        "### v0.3.0\\n- Two\\n- Shared\\n\\n### v0.2.0\\n- One"
+      );
+      assert_eq!(
+        updater::extract_notes_from_release_html(r#"<div class='markdown-body'><h3>Notes</h3><ul><li>Fast <code>sync</code></li><li>Clean UI</li></ul></div>"#),
+        "### Notes\\n- Fast \x60sync\x60\\n- Clean UI"
+      );
       assert_eq!(updater::install(b"bad", |_| Err("invalid"), |_| panic!()), Err("invalid"));
       assert_eq!(updater::install(b"ok", |_| Ok(()), |_| Err("failed")), Err("failed"));
+
+      let port_file = Path::new(${JSON.stringify(join(dest, "inst.port"))});
+      let listener = lifecycle::acquire_single_instance(port_file, "test-magic").expect("bind listener");
+      let (tx, rx) = std::sync::mpsc::channel();
+      lifecycle::spawn_focus_loop(listener, "test-magic", move || { let _ = tx.send(()); });
+      assert!(lifecycle::acquire_single_instance(port_file, "test-magic").is_none());
+      rx.recv_timeout(std::time::Duration::from_secs(2)).expect("focus ack received");
+
+      let port_file2 = Path::new(${JSON.stringify(join(dest, "inst2.port"))});
+      let si = SingleInstance::acquire(port_file2, "test-early").expect("acquire single instance");
+      assert!(SingleInstance::acquire(port_file2, "test-early").is_none());
+      let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+      let count_cb = std::sync::Arc::clone(&count);
+      let (tx2, rx2) = std::sync::mpsc::channel();
+      si.attach_focus(move || {
+        count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = tx2.send(());
+      });
+      rx2.recv_timeout(std::time::Duration::from_secs(2)).expect("early pending focus delivered");
+      assert!(SingleInstance::acquire(port_file2, "test-early").is_none());
+      rx2.recv_timeout(std::time::Duration::from_secs(2)).expect("live focus delivered");
+      assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
   `);
-  const bin = join(root, process.platform === "win32" ? "app.exe" : "app");
-  for (const [cmd, args] of [["rustc", ["--edition=2024", join(dest, "main.rs"), "-o", bin]], [bin, []]]) {
+  const bin24 = join(root, process.platform === "win32" ? "app24.exe" : "app24");
+  const bin21 = join(root, process.platform === "win32" ? "app21.exe" : "app21");
+  for (const [cmd, args] of [
+    ["rustc", ["--edition=2024", join(dest, "main.rs"), "-o", bin24]],
+    [bin24, []],
+    ["rustc", ["--edition=2021", join(dest, "main.rs"), "-o", bin21]],
+    [bin21, []],
+  ]) {
     const result = spawnSync(cmd, args, { encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr);
+  }
+});
+
+test("示例权限、紧凑顶栏与无拟物化约束", () => {
+  const conf = JSON.parse(readFileSync(join(import.meta.dirname, "demo/tauri.conf.json"), "utf8"));
+  const perms = conf.app.security.capabilities.flatMap(c => c.permissions);
+  assert(perms.includes("core:window:allow-start-dragging"));
+  assert(perms.includes("core:window:allow-is-fullscreen"));
+
+  const themeCss = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/theme.css"), "utf8");
+  assert(themeCss.includes("--kit-tb-size: 28px") && themeCss.includes("--kit-title-height: 40px"));
+
+  const css = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/layout.css"), "utf8");
+  assert(css.includes(":not(.kit-update-ring)"));
+  assert(css.includes(".kit-icon-btn.ghost"));
+  assert(css.includes(":not(.solid)"));
+  assert(css.includes("user-select: none"));
+  assert(!/gradient\(|backdrop-filter|inset\s+\d|box-shadow:\s*0\s+[1-9]/i.test(css));
+  assert(!css.includes(':root[data-header="compact"] .kit-bar[data-mac] { padding-left'));
+  assert(!css.includes(':root:not([data-header="compact"]) .kit-bar[data-mac] { padding-left'));
+
+  const panelTs = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/panel.ts"), "utf8");
+  assert(panelTs.includes("ArrowLeft") && panelTs.includes("F3"));
+  assert(panelTs.includes("defaultPrevented") && panelTs.includes("options.allow") && panelTs.includes('u?.stage !== "check"'));
+  assert(panelTs.includes("startUpdateLifecycle") && panelTs.includes("const block = blocks[i];"));
+
+  const windowsRs = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/windows.rs"), "utf8");
+  assert(windowsRs.includes("windows_sys::core::BOOL") && windowsRs.includes("tauri::{Emitter, Manager}"));
+  assert(!windowsRs.includes("Foundation::{BOOL"));
+
+  const hotkeyRs = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/hotkey.rs"), "utf8");
+  assert(hotkeyRs.includes("op_lock") && hotkeyRs.includes("record_restore_failure") && hotkeyRs.includes("first_available_on_main"));
+
+  const shellRs = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/shell.rs"), "utf8");
+  assert(shellRs.includes("pub fn reset_window_size(&self") && shellRs.includes("pub fn set_compact_header(&self"));
+
+  const updateRs = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/update.rs"), "utf8");
+  assert(updateRs.includes("UpdateState::Paused { .. }") && updateRs.includes("UpdateState::RestartRequired { .. }"));
+  assert(updateRs.includes("MAX_METADATA_BYTES") && updateRs.includes("DirCleanup") && updateRs.includes("select_ranked_asset") && updateRs.includes("state_rev"));
+
+  const skillMd = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/SKILL.md"), "utf8");
+  assert(skillMd.includes("updater") && skillMd.includes("SingleInstance::acquire"));
+  assert(skillMd.includes("templates/ci.yml") && skillMd.includes("templates/release.yml"));
+
+  const ciTpl = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/templates/ci.yml"), "utf8");
+  assert(ciTpl.includes("macos-15") && ciTpl.includes("windows-latest") && ciTpl.includes("1.90.0") && ciTpl.includes("concurrency:"));
+
+  const relTpl = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/templates/release.yml"), "utf8");
+  assert(relTpl.includes("SHA256SUMS.txt") && relTpl.includes("latest.json") && relTpl.includes("darwin-aarch64-unsigned-dmg") && relTpl.includes("windows-x86_64-msi") && relTpl.includes("delete-keychain"));
+
+  for (const rel of ["demo/icon.svg", "demo/icon-win.svg", "demo/tray-template.svg", "demo/web/mark.svg"]) {
+    const svg = readFileSync(join(import.meta.dirname, rel), "utf8");
+    assert(!/<(linearGradient|radialGradient|filter)\b|drop-shadow/i.test(svg), `${rel} 不应包含拟物化特效`);
+  }
+  const macIcon = readFileSync(join(import.meta.dirname, "demo/icon.svg"), "utf8");
+  assert(macIcon.includes("#111315") && macIcon.includes("#F8FAFC"));
+
+  const demoHtml = readFileSync(join(import.meta.dirname, "demo/web/index.html"), "utf8");
+  assert(!demoHtml.includes('id="themeTool"') && !demoHtml.includes('id="langTool"'));
+  assert(!demoHtml.includes('viewBox="0 0 16 16"'));
+  assert(/<button id="updateTrigger"[^>]*\bghost\b[^>]*\bhidden\b/.test(demoHtml));
+  assert(/<button id="open"[^>]*\bghost\b/.test(demoHtml));
+  assert(demoHtml.includes('data-t="aboutUpdates"') && demoHtml.includes('cx="12" cy="12" r="10"'));
+  assert(demoHtml.includes('viewBox="0 0 24 24"') && demoHtml.includes('r="10.25"'));
+
+  const demoJs = readFileSync(join(import.meta.dirname, "demo/web/app.js"), "utf8");
+  assert(demoJs.includes("isActionableUpdateState") && demoJs.includes("aboutUpdates") && demoJs.includes("startUpdateLifecycle"));
+  const tKeys = new Set([...demoHtml.matchAll(/data-t="([^"]+)"/g)].map(m => m[1]));
+  for (const k of tKeys) {
+    const matches = demoJs.match(new RegExp(`\\b${k}\\s*:`, "g")) || [];
+    assert(matches.length >= 2, `demo/web/app.js 缺少中英翻译键: ${k}`);
   }
 });

@@ -1,7 +1,9 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Close {
@@ -43,6 +45,16 @@ pub fn is_valid_installed_exe(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         if raw.contains("/Volumes/") || raw.contains("/AppTranslocation/") {
+            return false;
+        }
+        let in_app_bundle = path
+            .parent()
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("MacOS"))
+            .and_then(|p| p.parent())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Contents"))
+            .and_then(|p| p.parent())
+            .is_some_and(|app| app.extension().and_then(|e| e.to_str()) == Some("app"));
+        if !in_app_bundle {
             return false;
         }
     }
@@ -96,6 +108,76 @@ pub fn launch_agent_plist(label: &str, program: &str, args: &[&str]) -> String {
     )
 }
 
+fn read_bounded_line(stream: &mut TcpStream, max_bytes: usize, total_wait: Duration) -> Option<String> {
+    let deadline = Instant::now() + total_wait;
+    let mut buf = Vec::with_capacity(64);
+    let mut chunk = [0u8; 64];
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(max_bytes.saturating_sub(buf.len()));
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.contains(&b'\n') || buf.len() >= max_bytes {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            Err(_) => return None,
+        }
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn read_ack(stream: &mut TcpStream) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut ack = [0u8; 16];
+    let mut filled = 0usize;
+    while filled < ack.len() {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut ack[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                if ack[..filled].starts_with(b"OK") {
+                    return true;
+                }
+                if filled >= 2 && !ack[..filled].starts_with(b"OK") {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    ack[..filled].starts_with(b"OK")
+}
+
 pub fn acquire_single_instance(port_file: &Path, magic: &str) -> Option<TcpListener> {
     let existing_port = std::fs::read_to_string(port_file)
         .ok()
@@ -103,13 +185,15 @@ pub fn acquire_single_instance(port_file: &Path, magic: &str) -> Option<TcpListe
         .filter(|&port| port > 0);
     if let Some(port) = existing_port {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
             let mut payload = String::with_capacity(magic.len() + 1);
             payload.push_str(magic);
             payload.push('\n');
-            if stream.write_all(payload.as_bytes()).is_ok() {
-                let _ = stream.flush();
+            if stream.write_all(payload.as_bytes()).is_ok()
+                && stream.flush().is_ok()
+                && read_ack(&mut stream)
+            {
                 return None;
             }
         }
@@ -134,26 +218,81 @@ pub fn acquire_single_instance(port_file: &Path, magic: &str) -> Option<TcpListe
     Some(listener)
 }
 
+#[allow(dead_code)]
 pub fn spawn_focus_loop(
     listener: TcpListener,
     magic: &'static str,
     on_focus: impl Fn() + Send + 'static,
 ) {
-    let _ = std::thread::Builder::new()
-        .name("kit-single-instance".to_owned())
-        .spawn(move || {
-            for incoming in listener.incoming() {
-                let Ok(mut stream) = incoming else {
-                    break;
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
-                let mut buf = [0u8; 256];
-                let Ok(n) = stream.read(&mut buf) else {
-                    continue;
-                };
-                if std::str::from_utf8(&buf[..n]).is_ok_and(|text| text.trim() == magic) {
-                    on_focus();
+    let guard = SingleInstance::from_listener(listener, magic);
+    guard.attach_focus(on_focus);
+}
+
+type FocusCallback = Arc<Mutex<Box<dyn Fn() + Send>>>;
+
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct SingleInstance {
+    pending_focus: Arc<AtomicBool>,
+    on_focus: Arc<Mutex<Option<FocusCallback>>>,
+}
+
+#[allow(dead_code)]
+impl SingleInstance {
+    pub fn acquire(port_file: &Path, magic: &'static str) -> Option<Self> {
+        let listener = acquire_single_instance(port_file, magic)?;
+        Some(Self::from_listener(listener, magic))
+    }
+
+    pub fn from_listener(listener: TcpListener, magic: &'static str) -> Self {
+        let pending_focus = Arc::new(AtomicBool::new(false));
+        let on_focus: Arc<Mutex<Option<FocusCallback>>> = Arc::new(Mutex::new(None));
+        let pending_bg = Arc::clone(&pending_focus);
+        let cb_bg = Arc::clone(&on_focus);
+        let _ = std::thread::Builder::new()
+            .name("kit-single-instance".to_owned())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    let Ok(mut stream) = incoming else {
+                        break;
+                    };
+                    let Some(line) = read_bounded_line(&mut stream, 256, Duration::from_millis(400))
+                    else {
+                        continue;
+                    };
+                    if line.trim() == magic {
+                        let _ = stream.write_all(b"OK\n");
+                        let _ = stream.flush();
+                        let cb = {
+                            let guard = cb_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.is_none() {
+                                pending_bg.store(true, Ordering::SeqCst);
+                            }
+                            guard.clone()
+                        };
+                        if let Some(cb) = cb {
+                            let f = cb.lock().unwrap_or_else(|e| e.into_inner());
+                            f();
+                        }
+                    }
                 }
-            }
-        });
+            });
+        Self {
+            pending_focus,
+            on_focus,
+        }
+    }
+
+    pub fn attach_focus(&self, cb: impl Fn() + Send + 'static) {
+        let cb: FocusCallback = Arc::new(Mutex::new(Box::new(cb)));
+        let should_fire = {
+            let mut guard = self.on_focus.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(Arc::clone(&cb));
+            self.pending_focus.swap(false, Ordering::SeqCst)
+        };
+        if should_fire {
+            let f = cb.lock().unwrap_or_else(|e| e.into_inner());
+            f();
+        }
+    }
 }

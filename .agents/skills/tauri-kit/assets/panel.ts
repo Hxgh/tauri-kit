@@ -10,6 +10,9 @@ const CODE_TOKENS: Record<string, string> = {
   Enter: "Enter", Tab: "Tab", Backspace: "Backspace", Delete: "Delete", Insert: "Insert",
   Home: "Home", End: "End", PageUp: "PageUp", PageDown: "PageDown",
   ArrowUp: "ArrowUp", ArrowDown: "ArrowDown", ArrowLeft: "ArrowLeft", ArrowRight: "ArrowRight",
+  NumpadAdd: "NumpadAdd", NumpadSubtract: "NumpadSubtract", NumpadMultiply: "NumpadMultiply",
+  NumpadDivide: "NumpadDivide", NumpadDecimal: "NumpadDecimal", NumpadEnter: "NumpadEnter",
+  NumpadEqual: "NumpadEqual", PrintScreen: "PrintScreen",
 };
 
 export function isMacPlatform(): boolean {
@@ -45,8 +48,10 @@ export function sections(panel: HTMLElement) {
   const events = new AbortController();
   const options = { signal: events.signal };
   links.forEach((link, i) => link.addEventListener("click", () => {
+    const block = blocks[i];
+    if (!block) return;
     pane.scrollTo({
-      top: pane.scrollTop + blocks[i].getBoundingClientRect().top - pane.getBoundingClientRect().top - 20,
+      top: pane.scrollTop + block.getBoundingClientRect().top - pane.getBoundingClientRect().top - 20,
       behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
     });
   }, options));
@@ -168,6 +173,11 @@ export function formatShortcutParts(shortcut: string | null | undefined, isMac =
     if (u === "TAB") return isMac ? "⇥" : "Tab";
     if (u === "PAGEUP") return isMac ? "⇞" : "PgUp";
     if (u === "PAGEDOWN") return isMac ? "⇟" : "PgDn";
+    if (u === "HOME") return isMac ? "↖" : "Home";
+    if (u === "END") return isMac ? "↘" : "End";
+    if (u === "INSERT") return "Ins";
+    if (u === "PRINTSCREEN") return "PrtSc";
+    if (u === "NUMLOCK") return "NumLock";
     if (u === "MINUS") return "-";
     if (u === "EQUAL") return "=";
     if (u === "COMMA") return ",";
@@ -179,6 +189,13 @@ export function formatShortcutParts(shortcut: string | null | undefined, isMac =
     if (u === "SEMICOLON") return ";";
     if (u === "QUOTE") return "'";
     if (u === "BACKQUOTE") return "`";
+    if (u === "NUMPADADD") return "Num+";
+    if (u === "NUMPADSUBTRACT") return "Num-";
+    if (u === "NUMPADMULTIPLY") return "Num*";
+    if (u === "NUMPADDIVIDE") return "Num/";
+    if (u === "NUMPADDECIMAL") return "Num.";
+    if (u === "NUMPADENTER") return "NumEnter";
+    if (u === "NUMPADEQUAL") return "Num=";
     if (/^KEY[A-Z]$/.test(u)) return u.slice(3);
     if (/^DIGIT[0-9]$/.test(u)) return u.slice(5);
     if (/^NUMPAD[0-9]$/.test(u)) return "Num" + u.slice(6);
@@ -195,6 +212,7 @@ export interface WindowChromeBridge {
   minimize(): Promise<void> | void;
   toggleMaximize(): Promise<void> | void;
   isMaximized(): Promise<boolean>;
+  isFullscreen?(): Promise<boolean>;
   close(): Promise<void> | void;
   onResized?(cb: () => void): Promise<(() => void) | void> | void;
   onFocusChanged?(cb: (focused: boolean) => void): Promise<(() => void) | void> | void;
@@ -213,16 +231,47 @@ export function setupWindowChrome(
   root.classList.toggle("os-macos", !isWin);
   bar.toggleAttribute("data-win", isWin);
   bar.toggleAttribute("data-mac", !isWin);
-  if (!winControls) return;
-  winControls.hidden = !isWin;
-  if (!isWin || !bridge) return;
+  if (winControls) winControls.hidden = !isWin;
+
+  const ac = new AbortController();
+  let disposed = false;
+  const unsubs: Array<() => void> = [];
+  const track = (p: Promise<(() => void) | void> | void) => {
+    void Promise.resolve(p).then(fn => {
+      if (typeof fn !== "function") return;
+      if (disposed) fn();
+      else unsubs.push(fn);
+    });
+  };
+
+  if (bridge) {
+    root.classList.toggle("is-unfocused", !document.hasFocus());
+    track(bridge.onFocusChanged?.(focused => { root.classList.toggle("is-unfocused", !focused); }));
+    const checkFs = bridge.isFullscreen?.bind(bridge);
+    const refreshFs = async () => {
+      if (!checkFs) return;
+      const fs = await checkFs().catch(() => false);
+      root.classList.toggle("is-fullscreen", fs);
+    };
+    if (!isWin) {
+      track(bridge.onResized?.(() => { void refreshFs(); }));
+      void refreshFs();
+      return () => { disposed = true; ac.abort(); unsubs.forEach(fn => fn()); };
+    }
+  } else {
+    return () => { disposed = true; ac.abort(); };
+  }
+
+  if (!winControls) {
+    return () => { disposed = true; ac.abort(); unsubs.forEach(fn => fn()); };
+  }
 
   const minBtn = winControls.querySelector<HTMLButtonElement>("[data-win-min]");
   const maxBtn = winControls.querySelector<HTMLButtonElement>("[data-win-max]");
   const closeBtn = winControls.querySelector<HTMLButtonElement>("[data-win-close]");
-  minBtn?.addEventListener("click", () => void bridge.minimize());
-  maxBtn?.addEventListener("click", () => void bridge.toggleMaximize());
-  closeBtn?.addEventListener("click", () => void bridge.close());
+  minBtn?.addEventListener("click", () => void bridge.minimize(), { signal: ac.signal });
+  maxBtn?.addEventListener("click", () => void bridge.toggleMaximize(), { signal: ac.signal });
+  closeBtn?.addEventListener("click", () => void bridge.close(), { signal: ac.signal });
 
   const maxIcon = maxBtn?.querySelector("path");
   const refreshMax = async () => {
@@ -252,22 +301,208 @@ export function setupWindowChrome(
     void bridge.syncSnapButton({ visible, x, y, width, height });
   };
   const schedule = () => { if (!raf) raf = requestAnimationFrame(syncSnap); };
-  root.classList.toggle("is-unfocused", !document.hasFocus());
-  void bridge.onFocusChanged?.(focused => { root.classList.toggle("is-unfocused", !focused); schedule(); });
-  void bridge.onSnapState?.(state => {
+  track(bridge.onFocusChanged?.(() => schedule()));
+  track(bridge.onSnapState?.(state => {
     maxBtn?.classList.toggle("is-hover", !!state.hover);
     maxBtn?.classList.toggle("is-active", !!state.active);
-  });
-  void bridge.onResized?.(() => { void refreshMax(); schedule(); });
+  }));
+  track(bridge.onResized?.(() => {
+    void refreshMax();
+    if (bridge.isFullscreen) void bridge.isFullscreen().then(fs => root.classList.toggle("is-fullscreen", fs)).catch(() => {});
+    schedule();
+  }));
   const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(schedule) : null;
   ro?.observe(bar);
   if (maxBtn) ro?.observe(maxBtn);
   const mo = typeof MutationObserver !== "undefined" ? new MutationObserver(schedule) : null;
   document.querySelectorAll("dialog").forEach(d => mo?.observe(d, { attributes: true, attributeFilter: ["open"] }));
-  window.addEventListener("resize", schedule);
-  document.addEventListener("visibilitychange", schedule);
+  mo?.observe(root, { attributes: true, attributeFilter: ["data-header"] });
+  window.addEventListener("resize", schedule, { signal: ac.signal });
+  document.addEventListener("visibilitychange", schedule, { signal: ac.signal });
   void refreshMax();
   schedule();
+
+  return () => {
+    disposed = true;
+    if (raf) cancelAnimationFrame(raf);
+    ac.abort();
+    ro?.disconnect();
+    mo?.disconnect();
+    unsubs.forEach(fn => fn());
+  };
+}
+
+export interface HardenDesktopOptions {
+  allow?: (event: KeyboardEvent) => boolean;
+}
+
+export function hardenDesktop(options: HardenDesktopOptions = {}): () => void {
+  if (typeof document === "undefined" || typeof window === "undefined") return () => {};
+  const ac = new AbortController();
+  document.addEventListener("contextmenu", e => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("input, textarea, select, [contenteditable=''], [contenteditable='true'], [data-allow-contextmenu]")) return;
+    const sel = window.getSelection()?.toString();
+    if (sel) return;
+    e.preventDefault();
+  }, { signal: ac.signal });
+  window.addEventListener("keydown", e => {
+    if (e.defaultPrevented || e.isComposing) return;
+    if (document.querySelector(".is-recording, [data-shortcut-recording='true']")) return;
+    if (options.allow?.(e)) return;
+    const mod = e.metaKey || e.ctrlKey;
+    const key = e.key.toLowerCase();
+    if (
+      e.key === "F5"
+      || e.key === "F3"
+      || (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight"))
+      || (e.metaKey && (e.key === "[" || e.key === "]"))
+      || (mod && (key === "r" || key === "p" || key === "f" || key === "g" || key === "s" || key === "u" || key === "=" || key === "+" || key === "-" || key === "_" || key === "0"))
+    ) {
+      e.preventDefault();
+    }
+  }, { signal: ac.signal });
+  return () => ac.abort();
+}
+
+export interface UpdateStateLike {
+  status?: string | null;
+  stage?: string | null;
+  downloaded?: number | null;
+  total?: number | null;
+  downloadedBytes?: number | null;
+  totalBytes?: number | null;
+}
+
+export function isActionableUpdateState(u: UpdateStateLike | null | undefined): boolean {
+  const status = u?.status;
+  return status === "available"
+    || status === "downloading"
+    || status === "paused"
+    || status === "ready"
+    || status === "installing"
+    || status === "restart_required"
+    || (status === "error" && u?.stage !== "check");
+}
+
+export function getUpdatePercent(u: UpdateStateLike | null | undefined): number | null {
+  const status = u?.status;
+  if (status === "ready" || status === "installing" || status === "restart_required") return 100;
+  if (status !== "downloading" && status !== "paused") return null;
+  const total = u?.total ?? u?.totalBytes;
+  const done = u?.downloaded ?? u?.downloadedBytes ?? 0;
+  if (typeof total !== "number" || !Number.isFinite(total) || total <= 0) return null;
+  return Math.min(100, Math.max(0, Math.round((Math.max(0, done) / total) * 100)));
+}
+
+export function shouldRecheckUpdate(
+  lastCheckedAtMs: number,
+  nowMs = Date.now(),
+  intervalMs = 6 * 60 * 60 * 1000,
+): boolean {
+  return !Number.isFinite(lastCheckedAtMs) || lastCheckedAtMs <= 0 || nowMs - lastCheckedAtMs >= intervalMs;
+}
+
+export interface UpdateLifecycleOptions<T extends UpdateStateLike = UpdateStateLike> {
+  getState: () => Promise<T | null | undefined>;
+  check: (silent: boolean) => Promise<T | null | undefined>;
+  subscribe: (cb: (state: T) => void) => Promise<(() => void) | void> | (() => void) | void;
+  onState: (state: T) => void;
+  startupDelayMs?: number;
+  periodicIntervalMs?: number;
+  resumeIdleDelayMs?: number;
+  resumeIntervalMs?: number;
+}
+
+export function startUpdateLifecycle<T extends UpdateStateLike>(
+  options: UpdateLifecycleOptions<T>,
+): () => void {
+  if (typeof window === "undefined" || typeof document === "undefined") return () => {};
+  const startupDelayMs = options.startupDelayMs ?? 2_000;
+  const periodicIntervalMs = options.periodicIntervalMs ?? 6 * 60 * 60 * 1_000;
+  const resumeIdleDelayMs = options.resumeIdleDelayMs ?? 10_000;
+  const resumeIntervalMs = options.resumeIntervalMs ?? 30 * 60 * 1_000;
+  const ac = new AbortController();
+  let disposed = false;
+  let seq = 0;
+  let current: T | null = null;
+  let lastCheckAtMs = 0;
+  const bootedAtMs = Date.now();
+  const unsubs: Array<() => void> = [];
+
+  const apply = (next: T | null | undefined) => {
+    if (disposed || !next) return;
+    seq += 1;
+    current = next;
+    options.onState(next);
+  };
+
+  const syncSnapshot = () => {
+    const seenSeq = seq;
+    void options.getState()
+      .then(snap => {
+        if (disposed || !snap || seq !== seenSeq) return;
+        if (snap.status !== "idle" || (current && current.status !== "idle")) {
+          apply(snap);
+        }
+      })
+      .catch(() => {});
+  };
+
+  const runSilentCheck = () => {
+    if (disposed) return;
+    const status = current?.status;
+    if (
+      status === "checking"
+      || status === "downloading"
+      || status === "paused"
+      || status === "ready"
+      || status === "installing"
+      || status === "restart_required"
+    ) return;
+    const seenSeq = seq;
+    lastCheckAtMs = Date.now();
+    void options.check(true)
+      .then(next => {
+        if (!disposed && next && seq === seenSeq) apply(next);
+      })
+      .catch(() => {});
+  };
+
+  void Promise.resolve(options.subscribe(apply)).then(fn => {
+    if (typeof fn !== "function") return;
+    if (disposed) fn();
+    else unsubs.push(fn);
+  });
+
+  syncSnapshot();
+  const startupTimer = window.setTimeout(runSilentCheck, startupDelayMs);
+  const periodicTimer = window.setInterval(runSilentCheck, periodicIntervalMs);
+
+  document.addEventListener("visibilitychange", () => {
+    if (disposed || document.visibilityState !== "visible") return;
+    syncSnapshot();
+    const now = Date.now();
+    const status = current?.status ?? "idle";
+    if (status === "idle") {
+      if (now - bootedAtMs >= resumeIdleDelayMs && shouldRecheckUpdate(lastCheckAtMs, now, resumeIdleDelayMs)) {
+        runSilentCheck();
+      }
+      return;
+    }
+    const checkErr = status === "error" && current?.stage === "check";
+    if ((status === "up_to_date" || checkErr) && shouldRecheckUpdate(lastCheckAtMs, now, resumeIntervalMs)) {
+      runSilentCheck();
+    }
+  }, { signal: ac.signal });
+
+  return () => {
+    disposed = true;
+    window.clearTimeout(startupTimer);
+    window.clearInterval(periodicTimer);
+    ac.abort();
+    unsubs.forEach(fn => fn());
+  };
 }
 
 export function formatBytes(bytes: number | null | undefined): string {

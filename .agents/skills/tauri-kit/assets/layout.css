@@ -12,21 +12,24 @@
 .kit-bar button:focus-visible, .kit-win-btn:focus-visible { outline-offset: -2px; }
 .kit-dialog header button:focus:not(:focus-visible) { outline: none; }
 
-/* Unified 52px native-aligned topbar (macOS traffic-light inset + Windows caption buttons) */
+/* Unified 52px / compact 40px native-aligned topbar */
 .kit-bar {
   position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
-  height: var(--kit-title-height);
+  height: var(--kit-bar-height);
   border-bottom: 1px solid var(--kit-border);
-  padding: 0 16px;
+  padding: 0 var(--kit-bar-pad, 16px);
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
 }
-.kit-bar[data-mac] { padding-left: 102px; }
+.kit-bar[data-mac] { padding-left: var(--kit-mac-inset); }
 .kit-bar[data-mac]::before {
   content: "";
   position: absolute;
-  left: 90px;
+  left: var(--kit-mac-sep);
   top: 50%;
   transform: translateY(-50%);
   width: 1px;
@@ -34,8 +37,10 @@
   background: var(--kit-border);
   pointer-events: none;
 }
+html.is-fullscreen .kit-bar[data-mac] { padding-left: var(--kit-bar-pad, 16px); }
+html.is-fullscreen .kit-bar[data-mac]::before { display: none; }
 .kit-bar[data-win] { padding: 0 0 0 20px; }
-.kit-bar > :not(button):not(.kit-toolbar):not(.kit-win-controls) { pointer-events: none; }
+.kit-bar > :not(button, a, input, select, [role="button"], .kit-toolbar, .kit-win-controls, [data-interactive]) { pointer-events: none; }
 .kit-brand {
   display: flex;
   align-items: center;
@@ -57,24 +62,50 @@
 
 .kit-bar .kit-icon-btn,
 .kit-toolbar > button {
+  --kit-dot-ring: var(--kit-soft);
   position: relative;
   display: grid;
   place-items: center;
   flex: none;
-  width: 32px;
-  height: 32px;
+  width: var(--kit-tb-size);
+  height: var(--kit-tb-size);
   padding: 0;
   border: 1px solid var(--kit-border);
   border-radius: 7px;
   background: var(--kit-soft);
-  color: var(--kit-text);
+  color: var(--kit-tb-color, var(--kit-text));
   cursor: pointer;
   transition: background var(--kit-dur) var(--kit-ease), border-color var(--kit-dur) var(--kit-ease), color var(--kit-dur) var(--kit-ease);
 }
 .kit-bar .kit-icon-btn:hover:not(:disabled),
 .kit-toolbar > button:hover:not(:disabled) {
+  --kit-dot-ring: var(--kit-elevated);
   background: var(--kit-elevated);
   border-color: var(--kit-edge);
+}
+.kit-bar .kit-icon-btn:disabled,
+.kit-toolbar > button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.kit-bar .kit-icon-btn.ghost,
+:root[data-header="compact"] .kit-bar :is(.kit-icon-btn, .kit-toolbar > button):not(.solid) {
+  --kit-dot-ring: var(--kit-bg);
+  border-color: transparent;
+  background: transparent;
+  color: var(--kit-tb-color, var(--kit-muted));
+}
+.kit-bar .kit-icon-btn.ghost:is(:hover:not(:disabled), [aria-expanded="true"]),
+:root[data-header="compact"] .kit-bar :is(.kit-icon-btn, .kit-toolbar > button):not(.solid):is(:hover:not(:disabled), [aria-expanded="true"]) {
+  --kit-dot-ring: var(--kit-soft);
+  background: var(--kit-soft);
+  border-color: transparent;
+  color: var(--kit-tb-color, var(--kit-text));
+}
+.kit-bar .kit-icon-btn.ghost:active:not(:disabled),
+:root[data-header="compact"] .kit-bar :is(.kit-icon-btn, .kit-toolbar > button):not(.solid):active:not(:disabled) {
+  --kit-dot-ring: var(--kit-border);
+  background: var(--kit-border);
 }
 .kit-bar svg, .kit-dialog svg {
   width: 16px;
@@ -95,8 +126,8 @@
 }
 
 .kit-update-btn { overflow: visible; }
-.kit-update-btn.is-ready { color: var(--kit-good); }
-.kit-update-btn.is-error { color: var(--kit-bad); }
+.kit-update-btn.is-ready { --kit-tb-color: var(--kit-text); color: var(--kit-text); }
+.kit-update-btn.is-error { --kit-tb-color: var(--kit-bad); color: var(--kit-bad); }
 .kit-update-ring {
   position: absolute;
   inset: 2px;
@@ -113,7 +144,7 @@
   stroke-linecap: round;
   transition: stroke-dashoffset 140ms linear;
 }
-.kit-update-btn.is-ready .kit-update-ring-fill { stroke: var(--kit-good); }
+.kit-update-btn.is-ready .kit-update-ring-fill { stroke: var(--kit-text); }
 .kit-update-btn.is-paused .kit-update-ring-fill { stroke: var(--kit-muted); }
 .kit-update-dot {
   position: absolute;
@@ -122,7 +153,7 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  border: 1.5px solid var(--kit-soft);
+  border: 1.5px solid var(--kit-dot-ring, var(--kit-bg));
   background: var(--kit-text);
   pointer-events: none;
 }
@@ -151,7 +182,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 46px;
+  width: var(--kit-win-w);
   height: 100%;
   padding: 0;
   border: 0;
@@ -174,14 +205,30 @@
 .kit-win-btn.kit-win-close:active { background: color-mix(in srgb, var(--kit-win-close) 86%, #000); color: #ffffff; }
 .is-unfocused .kit-win-btn { color: var(--kit-faint); }
 
+:root[data-header="compact"] { --kit-bar-pad: 12px; }
+:root[data-header="compact"] .kit-bar { gap: 6px; }
+:root[data-header="compact"] .kit-bar[data-win] { padding: 0 0 0 14px; }
+:root[data-header="compact"] .kit-bar[data-mac]::before { height: 14px; }
+:root[data-header="compact"] .kit-toolbar { gap: 5px; }
+:root[data-header="compact"] .kit-brand svg { width: 18px; height: 18px; }
+:root[data-header="compact"] .kit-brand strong { font-size: 13.5px; }
+:root[data-header="compact"] .kit-bar .kit-icon-btn,
+:root[data-header="compact"] .kit-toolbar > button { border-radius: 6px; }
+:root[data-header="compact"] .kit-bar .kit-icon-btn svg:not(.kit-update-ring),
+:root[data-header="compact"] .kit-toolbar > button svg:not(.kit-update-ring) { width: 15px; height: 15px; }
+:root[data-header="compact"] .kit-update-dot { top: 3px; right: 3px; width: 5.5px; height: 5.5px; }
+
 @media (max-width: 600px) {
-  .kit-bar { gap: 6px; padding-inline: 12px; }
-  .kit-bar[data-mac] { padding-left: 98px; }
-  .kit-bar[data-mac]::before { left: 88px; }
+  :root { --kit-bar-pad: 12px; }
+  .kit-bar { gap: 6px; }
   .kit-bar[data-win] { padding: 0 0 0 14px; }
   .kit-toolbar { gap: 5px; }
-  .kit-bar .kit-icon-btn, .kit-toolbar > button { width: 28px; height: 28px; }
-  .kit-win-btn { width: 38px; }
+  :root:not([data-header="compact"]) {
+    --kit-mac-inset: 98px;
+    --kit-mac-sep: 88px;
+    --kit-tb-size: 28px;
+    --kit-win-w: 38px;
+  }
 }
 @media (max-width: 460px) {
   .kit-brand strong { display: none; }
@@ -197,11 +244,10 @@
   min-width: 148px;
   max-width: calc(100vw - 16px);
   padding: 4px;
-  border: 1px solid var(--kit-border);
+  border: 1px solid var(--kit-edge);
   border-radius: 9px;
   background: var(--kit-elevated);
   color: var(--kit-text);
-  box-shadow: 0 8px 24px #0003;
   font: 12px/16px -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
 }
 .kit-menu > span { display: block; font-size: 11px; font-weight: 500; color: var(--kit-muted); padding: 4px 8px; }
@@ -237,9 +283,8 @@
 .kit-dialog {
   color: var(--kit-text);
   background: var(--kit-bg);
-  border: 1px solid var(--kit-border);
+  border: 1px solid var(--kit-edge);
   border-radius: 12px;
-  box-shadow: 0 16px 48px rgb(0 0 0 / .24);
   overflow: hidden;
   padding: 0;
   max-width: none;
@@ -571,11 +616,10 @@
   max-width: calc(100% - 40px);
   padding: 8px 12px;
   border-radius: 8px;
-  border: 1px solid var(--kit-border);
+  border: 1px solid var(--kit-edge);
   background: var(--kit-elevated);
   color: var(--kit-text);
   font-size: 12px;
-  box-shadow: 0 8px 24px #0003;
 }
 
 @keyframes kit-in { from { transform: translateY(2px); } }

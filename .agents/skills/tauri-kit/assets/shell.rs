@@ -41,6 +41,7 @@ pub struct WindowSizeSnapshot {
     pub height: u32,
     pub default_width: u32,
     pub default_height: u32,
+    pub maximized: bool,
     pub is_default: bool,
 }
 
@@ -55,6 +56,8 @@ pub struct ShellState {
     main_tid: OnceLock<ThreadId>,
     explicit_quit: AtomicBool,
     tray_enabled: AtomicBool,
+    ready: AtomicBool,
+    compact_header: AtomicBool,
     bounds_path: PathBuf,
     bounds: Mutex<WindowBounds>,
     tray_items: Mutex<Option<TrayItems>>,
@@ -83,10 +86,40 @@ impl ShellState {
             main_tid,
             explicit_quit: AtomicBool::new(false),
             tray_enabled: AtomicBool::new(tray_enabled),
+            ready: AtomicBool::new(false),
+            compact_header: AtomicBool::new(false),
             bounds_path,
             bounds: Mutex::new(initial),
             tray_items: Mutex::new(None),
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn with_compact_header(self: &Arc<Self>, compact: bool) -> &Arc<Self> {
+        self.compact_header.store(compact, Ordering::SeqCst);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn is_compact_header(&self) -> bool {
+        self.compact_header.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_compact_header(&self, app: &AppHandle, compact: bool) -> tauri::Result<()> {
+        self.compact_header.store(compact, Ordering::SeqCst);
+        let label = self.cfg.window_label;
+        let toolbar_id = self.cfg.toolbar_id;
+        self.run_main(app, move |a| {
+            #[cfg(target_os = "macos")]
+            if let Some(win) = a.get_webview_window(label) {
+                macos::unified_with_options(&win, toolbar_id, compact)?;
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (a, label, toolbar_id, compact);
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
     }
 
     #[allow(dead_code)]
@@ -195,12 +228,15 @@ impl ShellState {
 
     pub fn current_size(&self) -> WindowSizeSnapshot {
         let guard = self.bounds.lock().unwrap_or_else(|e| e.into_inner());
+        let maximized = guard.maximized.unwrap_or(false);
         WindowSizeSnapshot {
             width: guard.width,
             height: guard.height,
             default_width: self.cfg.default_size.0,
             default_height: self.cfg.default_size.1,
-            is_default: window::is_default_size(guard.width, guard.height, self.cfg.default_size),
+            maximized,
+            is_default: !maximized
+                && window::is_default_size(guard.width, guard.height, self.cfg.default_size),
         }
     }
 
@@ -224,7 +260,11 @@ impl ShellState {
             let _ = win.show();
             let _ = win.set_focus();
             #[cfg(target_os = "macos")]
-            macos::refresh(&win);
+            let _ = macos::unified_with_options(
+                &win,
+                self.cfg.toolbar_id,
+                self.compact_header.load(Ordering::Relaxed),
+            );
             return Ok(());
         }
 
@@ -238,6 +278,7 @@ impl ShellState {
             .ok_or(tauri::Error::WindowNotFound)?;
         win_cfg.center = false;
 
+        self.ready.store(false, Ordering::SeqCst);
         let (rect, should_maximize) = self.compute_restored_rect(app);
 
         let win = WebviewWindowBuilder::from_config(app, &win_cfg)?
@@ -247,7 +288,11 @@ impl ShellState {
             .build()?;
 
         #[cfg(target_os = "macos")]
-        let _ = macos::unified_with_id(&win, self.cfg.toolbar_id);
+        let _ = macos::unified_with_options(
+            &win,
+            self.cfg.toolbar_id,
+            self.compact_header.load(Ordering::Relaxed),
+        );
         #[cfg(windows)]
         windows::configure_webview(&win);
 
@@ -258,13 +303,17 @@ impl ShellState {
             WindowEvent::Resized(size) => {
                 #[cfg(target_os = "macos")]
                 macos::refresh(&win_for_events);
-                let maximized = win_for_events.is_maximized().unwrap_or(false);
-                let minimized = win_for_events.is_minimized().unwrap_or(false);
-                if minimized {
+                if !me.ready.load(Ordering::Relaxed)
+                    || !win_for_events.is_visible().unwrap_or(false)
+                    || win_for_events.is_minimized().unwrap_or(false)
+                    || win_for_events.is_fullscreen().unwrap_or(false)
+                {
                     return;
                 }
-                if maximized {
+                if win_for_events.is_maximized().unwrap_or(false) {
                     me.update_maximized(true);
+                    let snap = me.current_size();
+                    let _ = app_handle.emit("window-size-changed", snap);
                     return;
                 }
                 let scale = win_for_events.scale_factor().unwrap_or(1.0);
@@ -283,8 +332,11 @@ impl ShellState {
                 let _ = app_handle.emit("window-size-changed", snap);
             }
             WindowEvent::Moved(pos) => {
-                if win_for_events.is_minimized().unwrap_or(false)
+                if !me.ready.load(Ordering::Relaxed)
+                    || !win_for_events.is_visible().unwrap_or(false)
+                    || win_for_events.is_minimized().unwrap_or(false)
                     || win_for_events.is_maximized().unwrap_or(false)
+                    || win_for_events.is_fullscreen().unwrap_or(false)
                 {
                     return;
                 }
@@ -297,6 +349,7 @@ impl ShellState {
                 macos::refresh(&win_for_events);
             }
             WindowEvent::CloseRequested { .. } => {
+                me.capture_window_bounds(&win_for_events);
                 let tray_alive = me.tray_enabled.load(Ordering::Relaxed);
                 let explicit = me.explicit_quit.load(Ordering::Relaxed);
                 match lifecycle::close(explicit, me.cfg.separate_core, tray_alive) {
@@ -304,6 +357,7 @@ impl ShellState {
                         me.explicit_quit.store(true, Ordering::SeqCst);
                     }
                     lifecycle::Close::DestroyWindow | lifecycle::Close::ExitUi => {
+                        me.ready.store(false, Ordering::SeqCst);
                         #[cfg(target_os = "macos")]
                         let _ =
                             app_handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -318,6 +372,7 @@ impl ShellState {
         }
         let _ = win.show();
         let _ = win.set_focus();
+        self.ready.store(true, Ordering::SeqCst);
         #[cfg(target_os = "macos")]
         macos::refresh(&win);
         Ok(())
@@ -333,6 +388,7 @@ impl ShellState {
             });
         if is_active {
             if let Some(win) = app.get_webview_window(self.cfg.window_label) {
+                self.capture_window_bounds(&win);
                 if self.is_tray_enabled() {
                     let _ = win.close();
                 } else {
@@ -346,9 +402,9 @@ impl ShellState {
 
     pub fn reset_window_size(&self, app: &AppHandle) -> tauri::Result<WindowSizeSnapshot> {
         let work = app
-            .primary_monitor()
-            .ok()
-            .flatten()
+            .get_webview_window(self.cfg.window_label)
+            .and_then(|win| win.current_monitor().ok().flatten())
+            .or_else(|| app.primary_monitor().ok().flatten())
             .map(monitor_to_work_rect)
             .unwrap_or(window::Rect {
                 x: 0,
@@ -369,23 +425,51 @@ impl ShellState {
         }
         self.save_bounds();
 
-        if let Some(win) = app.get_webview_window(self.cfg.window_label) {
-            if win.is_maximized().unwrap_or(false) {
-                let _ = win.unmaximize();
+        self.ready.store(false, Ordering::SeqCst);
+        let label = self.cfg.window_label;
+        let _ = self.run_main(app, move |a| {
+            if let Some(win) = a.get_webview_window(label) {
+                if win.is_maximized().unwrap_or(false) {
+                    let _ = win.unmaximize();
+                }
+                let _ = win.set_size(tauri::LogicalSize::new(
+                    f64::from(centered.width),
+                    f64::from(centered.height),
+                ));
+                let _ = win.set_position(tauri::LogicalPosition::new(
+                    f64::from(centered.x),
+                    f64::from(centered.y),
+                ));
+                #[cfg(target_os = "macos")]
+                macos::refresh(&win);
             }
-            let _ = win.set_size(tauri::LogicalSize::new(
-                f64::from(centered.width),
-                f64::from(centered.height),
-            ));
-            let _ = win.set_position(tauri::LogicalPosition::new(
-                f64::from(centered.x),
-                f64::from(centered.y),
-            ));
-        }
+        });
+        self.ready.store(true, Ordering::SeqCst);
 
         let snap = self.current_size();
         let _ = app.emit("window-size-changed", snap);
         Ok(snap)
+    }
+
+    fn capture_window_bounds(&self, win: &tauri::WebviewWindow) {
+        if win.is_minimized().unwrap_or(false) || win.is_fullscreen().unwrap_or(false) {
+            return;
+        }
+        if win.is_maximized().unwrap_or(false) {
+            self.update_maximized(true);
+            return;
+        }
+        let scale = win.scale_factor().unwrap_or(1.0);
+        let Ok(size) = win.inner_size() else {
+            return;
+        };
+        let logical = size.to_logical::<u32>(scale);
+        let pos = win
+            .outer_position()
+            .ok()
+            .map(|p| p.to_logical::<i32>(scale))
+            .map(|p| (p.x, p.y));
+        self.record_geometry(pos, logical.width, logical.height, false);
     }
 
     pub fn handle_run_event(self: &Arc<Self>, app: &AppHandle, event: &RunEvent) {
@@ -456,39 +540,23 @@ impl ShellState {
             .into_iter()
             .map(monitor_to_work_rect)
             .collect();
-        let fallback_work = app
+        let primary = app
             .primary_monitor()
             .ok()
             .flatten()
-            .map(monitor_to_work_rect)
-            .or_else(|| monitors.first().copied())
-            .unwrap_or(window::Rect {
-                x: 0,
-                y: 0,
-                width: 1440,
-                height: 900,
-            });
-
-        let candidate = window::Rect {
-            x: saved.x.unwrap_or(0),
-            y: saved.y.unwrap_or(0),
-            width: saved.width,
-            height: saved.height,
-        };
-        let rect = if saved.x.is_some()
-            && saved.y.is_some()
-            && window::intersects_any(candidate, &monitors)
-        {
-            let work = window::best_work_area(candidate, &monitors).unwrap_or(fallback_work);
-            window::restore(candidate, work, self.cfg.min_size)
-        } else {
-            let size = (
-                candidate.width.max(self.cfg.min_size.0),
-                candidate.height.max(self.cfg.min_size.1),
-            );
-            window::center_in_work(size, fallback_work)
-        };
-        (rect, saved.maximized.unwrap_or(false))
+            .map(monitor_to_work_rect);
+        window::compute_restore(
+            window::Bounds {
+                x: saved.x,
+                y: saved.y,
+                width: saved.width,
+                height: saved.height,
+                maximized: saved.maximized.unwrap_or(false),
+            },
+            &monitors,
+            primary,
+            self.cfg.min_size,
+        )
     }
 
     fn update_maximized(&self, maximized: bool) {
@@ -539,7 +607,7 @@ impl ShellState {
 }
 
 fn monitor_to_work_rect(m: tauri::Monitor) -> window::Rect {
-    let scale = m.scale_factor();
+    let scale = m.scale_factor().max(0.5);
     let wa = m.work_area();
     let pos = wa.position.to_logical::<i32>(scale);
     let size = wa.size.to_logical::<u32>(scale);

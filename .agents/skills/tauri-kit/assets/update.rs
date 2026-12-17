@@ -129,6 +129,7 @@ struct PartMeta {
 
 struct Inner {
     state: UpdateState,
+    state_rev: u64,
     candidate: Option<UpdateCandidate>,
     cached: Option<CachedArtifact>,
     cancel_tx: Option<watch::Sender<bool>>,
@@ -151,6 +152,7 @@ impl ManagerState {
             config,
             inner: Arc::new(Mutex::new(Inner {
                 state: UpdateState::Idle,
+                state_rev: 0,
                 candidate: None,
                 cached: None,
                 cancel_tx: None,
@@ -185,7 +187,11 @@ pub fn cleanup_updates_dir(dir: &Path, current_version: &str) {
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if path.is_dir() && name_str.starts_with("stage-") {
+        if path.is_dir()
+            && (name_str.starts_with("stage-")
+                || name_str.starts_with("staging-")
+                || name_str.starts_with(".bak"))
+        {
             let _ = std::fs::remove_dir_all(&path);
             continue;
         }
@@ -226,6 +232,17 @@ pub async fn check_for_updates(app: &AppHandle, mgr: &ManagerState, silent: bool
     .await
 }
 
+fn is_protected_or_active_update_state(state: &UpdateState) -> bool {
+    matches!(
+        state,
+        UpdateState::Downloading { .. }
+            | UpdateState::Paused { .. }
+            | UpdateState::Ready { .. }
+            | UpdateState::Installing { .. }
+            | UpdateState::RestartRequired { .. }
+    )
+}
+
 pub async fn check_for_updates_with_sink(
     mgr: &ManagerState,
     endpoints: &EndpointConfig,
@@ -235,25 +252,23 @@ pub async fn check_for_updates_with_sink(
     sink: StateSink,
 ) -> UpdateState {
     let _op = mgr.op_lock.lock().await;
-    {
+    let expected_rev = {
         let mut guard = mgr.inner.lock().await;
-        match &guard.state {
-            UpdateState::Checking
-            | UpdateState::Downloading { .. }
-            | UpdateState::Installing { .. } => {
-                return guard.state.clone();
-            }
-            _ => {}
+        if matches!(guard.state, UpdateState::Checking) || is_protected_or_active_update_state(&guard.state) {
+            return guard.state.clone();
         }
-        guard.state = UpdateState::Checking;
         if !silent {
+            guard.state_rev = guard.state_rev.wrapping_add(1);
+            guard.state = UpdateState::Checking;
             sink(&guard.state);
         }
-    }
+        guard.state_rev
+    };
 
     let Some(current) = updater::parse_semver_triplet(current_version) else {
         return set_check_error_with_sink(
             mgr,
+            expected_rev,
             silent,
             format!("Invalid current version: {current_version}"),
             &sink,
@@ -263,7 +278,7 @@ pub async fn check_for_updates_with_sink(
 
     let client = match build_http_client(&mgr.config) {
         Ok(c) => c,
-        Err(msg) => return set_check_error_with_sink(mgr, silent, msg, &sink).await,
+        Err(msg) => return set_check_error_with_sink(mgr, expected_rev, silent, msg, &sink).await,
     };
 
     let candidate =
@@ -275,13 +290,17 @@ pub async fn check_for_updates_with_sink(
                     checked_at: now_unix_secs(),
                 };
                 let mut guard = mgr.inner.lock().await;
+                if guard.state_rev != expected_rev || is_protected_or_active_update_state(&guard.state) {
+                    return guard.state.clone();
+                }
                 guard.candidate = None;
                 guard.cached = None;
+                guard.state_rev = guard.state_rev.wrapping_add(1);
                 guard.state = state.clone();
                 sink(&state);
                 return state;
             }
-            Err(msg) => return set_check_error_with_sink(mgr, silent, msg, &sink).await,
+            Err(msg) => return set_check_error_with_sink(mgr, expected_rev, silent, msg, &sink).await,
         };
 
     if let Some(dir) = cache_dir {
@@ -293,12 +312,16 @@ pub async fn check_for_updates_with_sink(
         {
             let ready = ready_state(&candidate, actual_size);
             let mut guard = mgr.inner.lock().await;
+            if guard.state_rev != expected_rev || is_protected_or_active_update_state(&guard.state) {
+                return guard.state.clone();
+            }
             guard.candidate = Some(candidate.clone());
             guard.cached = Some(CachedArtifact {
                 candidate,
                 path: cached_path,
                 size: actual_size,
             });
+            guard.state_rev = guard.state_rev.wrapping_add(1);
             guard.state = ready.clone();
             sink(&ready);
             return ready;
@@ -307,8 +330,12 @@ pub async fn check_for_updates_with_sink(
 
     let avail = available_state(&candidate);
     let mut guard = mgr.inner.lock().await;
+    if guard.state_rev != expected_rev || is_protected_or_active_update_state(&guard.state) {
+        return guard.state.clone();
+    }
     guard.candidate = Some(candidate);
     guard.cached = None;
+    guard.state_rev = guard.state_rev.wrapping_add(1);
     guard.state = avail.clone();
     sink(&avail);
     avail
@@ -351,10 +378,15 @@ pub async fn start_download_with_sink(
                 path: final_path,
                 size,
             });
+            guard.state_rev = guard.state_rev.wrapping_add(1);
             guard.state = ready.clone();
             sink(&ready);
             return Ok(ready);
         }
+
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| format!("Failed to create updates directory: {e}"))?;
 
         let existing_len = tokio::fs::metadata(&part_path)
             .await
@@ -374,6 +406,7 @@ pub async fn start_download_with_sink(
         let dl_gen = guard.download_gen;
         guard.cancel_tx = Some(tx);
         guard.stop_mode = None;
+        guard.state_rev = guard.state_rev.wrapping_add(1);
         guard.state = UpdateState::Downloading {
             version: candidate.version.clone(),
             downloaded: initial_downloaded,
@@ -383,10 +416,6 @@ pub async fn start_download_with_sink(
         sink(&guard.state);
         (candidate, rx, initial_downloaded, dl_gen)
     };
-
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|e| format!("Failed to create updates directory: {e}"))?;
 
     let mgr_clone = mgr.clone();
     let allow_custom = endpoints.allow_custom_origin;
@@ -454,6 +483,7 @@ pub async fn cancel_download_with_sink(
         }
         if let Some(cand) = &guard.candidate {
             let next = available_state(cand);
+            guard.state_rev = guard.state_rev.wrapping_add(1);
             guard.state = next.clone();
             sink(&next);
             return next;
@@ -468,13 +498,18 @@ pub async fn install_update(app: &AppHandle, mgr: &ManagerState) -> Result<Updat
         let mut guard = mgr.inner.lock().await;
         match &guard.state {
             UpdateState::Installing { .. } => return Ok(guard.state.clone()),
-            UpdateState::Ready { .. } => {}
+            UpdateState::Ready { .. }
+            | UpdateState::Error {
+                stage: ErrorStage::Install,
+                ..
+            } => {}
             _ => return Err("No downloaded update is ready to install".to_owned()),
         }
         let cached = guard
             .cached
             .clone()
             .ok_or_else(|| "Missing cached installer path".to_owned())?;
+        guard.state_rev = guard.state_rev.wrapping_add(1);
         guard.state = UpdateState::Installing {
             version: cached.candidate.version.clone(),
         };
@@ -486,10 +521,14 @@ pub async fn install_update(app: &AppHandle, mgr: &ManagerState) -> Result<Updat
     let expected_sha = cached.candidate.sha256.clone();
     let (actual_sha, _) = match file_sha256(&archive_path).await {
         Ok(v) => v,
-        Err(e) => return Err(set_install_error(app, mgr, &cached.candidate, e).await),
+        Err(e) => {
+            invalidate_corrupt_cache(mgr, &archive_path).await;
+            return Err(set_download_recovery_error(app, mgr, &cached.candidate, e).await);
+        }
     };
     if actual_sha != expected_sha {
-        return Err(set_install_error(
+        invalidate_corrupt_cache(mgr, &archive_path).await;
+        return Err(set_download_recovery_error(
             app,
             mgr,
             &cached.candidate,
@@ -509,20 +548,50 @@ pub async fn install_update(app: &AppHandle, mgr: &ManagerState) -> Result<Updat
 
     match install_res {
         Ok(relaunch) => {
+            if let Err(err) = relaunch() {
+                return Err(set_install_error(app, mgr, &cached.candidate, err).await);
+            }
             let state = UpdateState::RestartRequired {
                 version: cached.candidate.version.clone(),
             };
             {
                 let mut guard = mgr.inner.lock().await;
+                guard.state_rev = guard.state_rev.wrapping_add(1);
                 guard.state = state.clone();
             }
             let _ = app.emit(UPDATE_STATE_EVENT, &state);
-            relaunch();
             app.exit(0);
             Ok(state)
         }
         Err(err) => Err(set_install_error(app, mgr, &cached.candidate, err).await),
     }
+}
+
+async fn invalidate_corrupt_cache(mgr: &ManagerState, archive_path: &Path) {
+    let _ = tokio::fs::remove_file(archive_path).await;
+    let mut guard = mgr.inner.lock().await;
+    guard.cached = None;
+}
+
+async fn set_download_recovery_error(
+    app: &AppHandle,
+    mgr: &ManagerState,
+    cand: &UpdateCandidate,
+    message: String,
+) -> String {
+    let err = UpdateState::Error {
+        stage: ErrorStage::Download,
+        message: message.clone(),
+        version: Some(cand.version.clone()),
+        downloaded: Some(0),
+        total: cand.total,
+        asset_name: Some(cand.asset_name.clone()),
+    };
+    let mut guard = mgr.inner.lock().await;
+    guard.state_rev = guard.state_rev.wrapping_add(1);
+    guard.state = err.clone();
+    let _ = app.emit(UPDATE_STATE_EVENT, &err);
+    message
 }
 
 async fn set_install_error(
@@ -540,6 +609,7 @@ async fn set_install_error(
         asset_name: Some(cand.asset_name.clone()),
     };
     let mut guard = mgr.inner.lock().await;
+    guard.state_rev = guard.state_rev.wrapping_add(1);
     guard.state = err.clone();
     let _ = app.emit(UPDATE_STATE_EVENT, &err);
     message
@@ -547,13 +617,18 @@ async fn set_install_error(
 
 async fn set_check_error_with_sink(
     mgr: &ManagerState,
+    expected_rev: u64,
     silent: bool,
     message: String,
     sink: &StateSink,
 ) -> UpdateState {
     let mut guard = mgr.inner.lock().await;
+    if guard.state_rev != expected_rev || is_protected_or_active_update_state(&guard.state) {
+        return guard.state.clone();
+    }
     if silent {
         if matches!(guard.state, UpdateState::Checking) {
+            guard.state_rev = guard.state_rev.wrapping_add(1);
             guard.state = UpdateState::Idle;
         }
         return guard.state.clone();
@@ -566,6 +641,7 @@ async fn set_check_error_with_sink(
         total: None,
         asset_name: None,
     };
+    guard.state_rev = guard.state_rev.wrapping_add(1);
     guard.state = state.clone();
     sink(&state);
     state
@@ -933,6 +1009,7 @@ async fn finish_download_stopped(ctx: &StoppedCtx<'_>) {
         let _ = tokio::fs::remove_file(meta_path).await;
         let next = available_state(cand);
         let mut guard = mgr.inner.lock().await;
+        guard.state_rev = guard.state_rev.wrapping_add(1);
         guard.state = next.clone();
         sink(&next);
     } else {
@@ -943,6 +1020,7 @@ async fn finish_download_stopped(ctx: &StoppedCtx<'_>) {
             asset_name: cand.asset_name.clone(),
         };
         let mut guard = mgr.inner.lock().await;
+        guard.state_rev = guard.state_rev.wrapping_add(1);
         guard.state = next.clone();
         sink(&next);
     }
@@ -971,6 +1049,7 @@ async fn finish_download_error(
         total,
         asset_name: Some(cand.asset_name.clone()),
     };
+    guard.state_rev = guard.state_rev.wrapping_add(1);
     guard.state = err.clone();
     sink(&err);
 }
@@ -996,6 +1075,7 @@ async fn finish_download_ready(
         path,
         size,
     });
+    guard.state_rev = guard.state_rev.wrapping_add(1);
     guard.state = ready.clone();
     sink(&ready);
 }
@@ -1061,20 +1141,27 @@ fn parse_content_range_total(header: Option<&reqwest::header::HeaderValue>) -> O
     slash.parse::<u64>().ok()
 }
 
-fn build_http_client(config: &UpdateConfig) -> Result<reqwest::Client, String> {
-    let mut roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let native = rustls_native_certs::load_native_certs();
-    let _ = roots.add_parsable_certificates(native.certs);
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS protocol config error: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+fn cached_tls_config() -> Result<rustls::ClientConfig, String> {
+    static TLS: std::sync::OnceLock<Result<rustls::ClientConfig, String>> =
+        std::sync::OnceLock::new();
+    TLS.get_or_init(|| {
+        let mut roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let native = rustls_native_certs::load_native_certs();
+        let _ = roots.add_parsable_certificates(native.certs);
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS protocol config error: {e}"))
+            .map(|b| b.with_root_certificates(roots).with_no_client_auth())
+    })
+    .clone()
+}
 
+fn build_http_client(config: &UpdateConfig) -> Result<reqwest::Client, String> {
+    let tls = cached_tls_config()?;
     reqwest::Client::builder()
         .use_preconfigured_tls(tls)
         .user_agent(config.user_agent)
@@ -1109,6 +1196,35 @@ fn validate_url_origin(
     Err(format!("Disallowed update URL host: {url}"))
 }
 
+const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
+
+async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(format!("Response body exceeds {max_bytes} bytes limit"));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading response body: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("Response body exceeds {max_bytes} bytes limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_bounded_text(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+    let bytes = read_bounded_bytes(resp, max_bytes).await?;
+    String::from_utf8(bytes).map_err(|e| format!("Invalid UTF-8 response: {e}"))
+}
+
 async fn get_following_allowed_redirects(
     client: &reqwest::Client,
     start_url: &str,
@@ -1119,7 +1235,7 @@ async fn get_following_allowed_redirects(
     let mut current = start_url.to_owned();
     for _ in 0..8 {
         validate_url_origin(&current, allow_custom, custom_origins)?;
-        let mut req = client.get(&current);
+        let mut req = client.get(&current).timeout(Duration::from_secs(15));
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
@@ -1290,6 +1406,7 @@ async fn resolve_candidate(
         client,
         config,
         &manifest_url,
+        &api_url,
         current_str,
         current,
         allow_custom,
@@ -1333,22 +1450,70 @@ async fn resolve_candidate(
     }
 }
 
-fn platform_manifest_keys() -> &'static [&'static str] {
+fn platform_manifest_keys(prefer_signed: Option<bool>) -> &'static [&'static str] {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        &["darwin-aarch64", "macos-aarch64"]
+        if prefer_signed == Some(true) {
+            &[
+                "darwin-aarch64",
+                "macos-aarch64",
+                "darwin-aarch64-dmg",
+                "macos-aarch64-dmg",
+            ]
+        } else {
+            &[
+                "darwin-aarch64-unsigned",
+                "macos-aarch64-unsigned",
+                "darwin-aarch64",
+                "macos-aarch64",
+                "darwin-aarch64-unsigned-dmg",
+                "macos-aarch64-unsigned-dmg",
+                "darwin-aarch64-dmg",
+                "macos-aarch64-dmg",
+            ]
+        }
     }
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
-        &["darwin-x86_64", "macos-x86_64"]
+        if prefer_signed == Some(true) {
+            &[
+                "darwin-x86_64",
+                "macos-x86_64",
+                "darwin-x86_64-dmg",
+                "macos-x86_64-dmg",
+            ]
+        } else {
+            &[
+                "darwin-x86_64-unsigned",
+                "macos-x86_64-unsigned",
+                "darwin-x86_64",
+                "macos-x86_64",
+                "darwin-x86_64-unsigned-dmg",
+                "macos-x86_64-unsigned-dmg",
+                "darwin-x86_64-dmg",
+                "macos-x86_64-dmg",
+            ]
+        }
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
-        &["windows-x86_64", "win-x86_64"]
+        let _ = prefer_signed;
+        &[
+            "windows-x86_64",
+            "win-x86_64",
+            "windows-x86_64-msi",
+            "win-x86_64-msi",
+        ]
     }
     #[cfg(all(windows, target_arch = "aarch64"))]
     {
-        &["windows-aarch64", "win-aarch64"]
+        let _ = prefer_signed;
+        &[
+            "windows-aarch64",
+            "win-aarch64",
+            "windows-aarch64-msi",
+            "win-aarch64-msi",
+        ]
     }
     #[cfg(not(any(
         all(
@@ -1358,6 +1523,7 @@ fn platform_manifest_keys() -> &'static [&'static str] {
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     )))]
     {
+        let _ = prefer_signed;
         &[]
     }
 }
@@ -1398,10 +1564,137 @@ fn kind_priority(kind: AssetKind) -> u8 {
     }
 }
 
+fn current_bundle_is_signed() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let raw_exe = std::env::current_exe().ok()?;
+        let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+        let app = find_enclosing_app_bundle(&exe)?;
+        Some(read_codesign_team_id(&app).is_some())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn requires_signed_bundle(config: &UpdateConfig) -> Option<bool> {
+    if config.expected_team_id.is_some() {
+        Some(true)
+    } else {
+        current_bundle_is_signed()
+    }
+}
+
+fn signing_match_score(asset_name: &str, prefer_signed: Option<bool>) -> u8 {
+    match prefer_signed {
+        Some(true) => u8::from(!updater::is_unsigned_asset_name(asset_name)),
+        Some(false) => u8::from(updater::is_unsigned_asset_name(asset_name)),
+        None => 1,
+    }
+}
+
+fn select_ranked_asset<'a, T>(
+    items: &'a [T],
+    name_of: impl Fn(&T) -> &str,
+    arch: &str,
+    prefer_signed: Option<bool>,
+) -> Option<(&'a T, AssetKind)> {
+    let mut best: Option<((u8, u8, u8), &'a T, AssetKind)> = None;
+    for item in items {
+        let name = name_of(item);
+        let Some(kind) = updater::classify_asset_name(name) else {
+            continue;
+        };
+        if !is_kind_supported_on_current_os(kind) {
+            continue;
+        }
+        if prefer_signed == Some(true) && updater::is_unsigned_asset_name(name) {
+            continue;
+        }
+        let Some(arch_score) = updater::arch_match_score(name, arch) else {
+            continue;
+        };
+        let rank = (
+            kind_priority(kind),
+            signing_match_score(name, prefer_signed),
+            arch_score,
+        );
+        if best.as_ref().is_none_or(|(b_rank, _, _)| rank > *b_rank) {
+            best = Some((rank, item, kind));
+        }
+    }
+    best.map(|(_, item, kind)| (item, kind))
+}
+
+async fn fetch_multi_version_notes(
+    client: &reqwest::Client,
+    api_url: &str,
+    current: [u64; 3],
+    latest: [u64; 3],
+    allow_custom: bool,
+    custom: &[String],
+) -> Option<String> {
+    let base = api_url.strip_suffix("/releases/latest")?;
+    let list_url = format!("{base}/releases?per_page=10");
+    let (resp, _) = tokio::time::timeout(
+        Duration::from_secs(3),
+        get_following_allowed_redirects(
+            client,
+            &list_url,
+            &[("Accept", "application/vnd.github+json")],
+            allow_custom,
+            custom,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(3),
+        read_bounded_bytes(resp, MAX_METADATA_BYTES),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let releases: Vec<GithubReleaseApi> = serde_json::from_slice(&bytes).ok()?;
+    let mut saw_latest = false;
+    let mut matching: Vec<([u64; 3], String, String)> = releases
+        .into_iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .filter_map(|r| {
+            let (ver, pre) = updater::parse_semver(&r.tag_name)?;
+            if pre || ver <= current || ver > latest {
+                return None;
+            }
+            if ver == latest {
+                saw_latest = true;
+            }
+            let body = r.body.unwrap_or_default();
+            Some((ver, r.tag_name, body))
+        })
+        .collect();
+    if !saw_latest || matching.is_empty() {
+        return None;
+    }
+    matching.sort_by(|a, b| b.0.cmp(&a.0));
+    let entries: Vec<(String, String)> = matching
+        .into_iter()
+        .map(|(_, tag, body)| (tag, body))
+        .collect();
+    let merged = updater::merge_release_notes(&entries);
+    (!merged.is_empty()).then_some(merged)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn try_layer_manifest(
     client: &reqwest::Client,
     config: &UpdateConfig,
     url: &str,
+    api_url: &str,
     current_str: &str,
     current: [u64; 3],
     allow_custom: bool,
@@ -1418,10 +1711,9 @@ async fn try_layer_manifest(
     if !resp.status().is_success() {
         return Err(format!("Manifest HTTP {}", resp.status().as_u16()));
     }
-    let manifest: ManifestJson = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid manifest JSON: {e}"))?;
+    let bytes = read_bounded_bytes(resp, MAX_METADATA_BYTES).await?;
+    let manifest: ManifestJson =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid manifest JSON: {e}"))?;
     let Some((ver, prerelease)) = updater::parse_semver(&manifest.version) else {
         return Err("Invalid manifest version".to_owned());
     };
@@ -1429,16 +1721,21 @@ async fn try_layer_manifest(
         return Ok(None);
     }
 
-    let entry = platform_manifest_keys()
+    let prefer_signed = requires_signed_bundle(config);
+    let (entry, asset_name, kind) = platform_manifest_keys(prefer_signed)
         .iter()
-        .find_map(|k| manifest.platforms.get(*k))
+        .find_map(|k| {
+            let entry = manifest.platforms.get(*k)?;
+            let name = asset_name_from_url(&entry.url)?;
+            if prefer_signed == Some(true) && updater::is_unsigned_asset_name(&name) {
+                return None;
+            }
+            let kind = updater::classify_asset_name(&name)
+                .filter(|kind| is_kind_supported_on_current_os(*kind))?;
+            Some((entry, name, kind))
+        })
         .ok_or_else(|| "Manifest does not contain a matching platform".to_owned())?;
     validate_url_origin(&entry.url, allow_custom, custom)?;
-    let asset_name = asset_name_from_url(&entry.url)
-        .ok_or_else(|| "Invalid asset URL in manifest".to_owned())?;
-    let kind = updater::classify_asset_name(&asset_name)
-        .filter(|k| is_kind_supported_on_current_os(*k))
-        .ok_or_else(|| "Unsupported bundle format in manifest".to_owned())?;
 
     let sha256 = if let Some(s) = entry
         .sha256
@@ -1454,15 +1751,19 @@ async fn try_layer_manifest(
         if !sresp.status().is_success() {
             return Err("Manifest missing SHA-256 and SHA256SUMS.txt unavailable".to_owned());
         }
-        let body = sresp.text().await.map_err(|e| e.to_string())?;
+        let body = read_bounded_text(sresp, MAX_CHECKSUMS_BYTES).await?;
         updater::parse_sha256_sums(&body, &asset_name)
             .ok_or_else(|| "SHA256SUMS.txt missing asset checksum".to_owned())?
     };
 
+    let notes = fetch_multi_version_notes(client, api_url, current, ver, allow_custom, custom)
+        .await
+        .unwrap_or_else(|| updater::clean_release_notes(manifest.notes.as_deref().unwrap_or("")));
+
     Ok(Some(UpdateCandidate {
         version: manifest.version.trim_start_matches(['v', 'V']).to_owned(),
         current: current_str.to_owned(),
-        notes: updater::clean_release_notes(manifest.notes.as_deref().unwrap_or("")),
+        notes,
         pub_date: manifest.pub_date,
         asset_name,
         download_url: entry.url.clone(),
@@ -1493,10 +1794,9 @@ async fn try_layer_api(
     if !resp.status().is_success() {
         return Err(format!("GitHub API HTTP {}", resp.status().as_u16()));
     }
-    let rel: GithubReleaseApi = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid GitHub API JSON: {e}"))?;
+    let bytes = read_bounded_bytes(resp, MAX_METADATA_BYTES).await?;
+    let rel: GithubReleaseApi =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid GitHub API JSON: {e}"))?;
     if rel.draft || rel.prerelease {
         return Ok(None);
     }
@@ -1508,22 +1808,8 @@ async fn try_layer_api(
     }
 
     let (_, arch) = target_os_arch();
-    let mut ranked: Vec<(u8, u8, &GithubAssetApi, AssetKind)> = rel
-        .assets
-        .iter()
-        .filter_map(|a| {
-            let kind = updater::classify_asset_name(&a.name)?;
-            if !is_kind_supported_on_current_os(kind) {
-                return None;
-            }
-            let arch_score = updater::arch_match_score(&a.name, arch)?;
-            Some((kind_priority(kind), arch_score, a, kind))
-        })
-        .collect();
-    ranked.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-    let (_, _, chosen, kind) = ranked
-        .into_iter()
-        .next()
+    let prefer_signed = requires_signed_bundle(config);
+    let (chosen, kind) = select_ranked_asset(&rel.assets, |a| a.name.as_str(), arch, prefer_signed)
         .ok_or_else(|| "No matching release asset for current platform".to_owned())?;
     validate_url_origin(&chosen.browser_download_url, allow_custom, custom)?;
 
@@ -1554,16 +1840,20 @@ async fn try_layer_api(
                 sresp.status().as_u16()
             ));
         }
-        let body = sresp.text().await.map_err(|e| e.to_string())?;
+        let body = read_bounded_text(sresp, MAX_CHECKSUMS_BYTES).await?;
         updater::parse_sha256_sums(&body, &chosen.name)
             .ok_or_else(|| format!("SHA256SUMS.txt has no checksum for {}", chosen.name))?
     };
+
+    let notes = fetch_multi_version_notes(client, url, current, ver, allow_custom, custom)
+        .await
+        .unwrap_or_else(|| updater::clean_release_notes(rel.body.as_deref().unwrap_or("")));
 
     let clean_ver = rel.tag_name.trim_start_matches(['v', 'V']).to_owned();
     Ok(Some(UpdateCandidate {
         version: clean_ver,
         current: current_str.to_owned(),
-        notes: updater::clean_release_notes(rel.body.as_deref().unwrap_or("")),
+        notes,
         pub_date: rel.published_at,
         asset_name: chosen.name.clone(),
         download_url: chosen.browser_download_url.clone(),
@@ -1596,7 +1886,7 @@ async fn try_layer_html(
     if !resp.status().is_success() {
         return Err(format!("GitHub HTML HTTP {}", resp.status().as_u16()));
     }
-    let html_body = resp.text().await.map_err(|e| e.to_string())?;
+    let html_body = read_bounded_text(resp, MAX_METADATA_BYTES).await?;
     let tag = extract_tag_from_url(&final_url)
         .or_else(|| extract_tag_from_html(&html_body))
         .ok_or_else(|| "Unable to determine latest release tag".to_owned())?;
@@ -1607,6 +1897,7 @@ async fn try_layer_html(
         return Ok(None);
     }
 
+    let notes = updater::extract_notes_from_release_html(&html_body);
     let origin = updater::url_origin(&final_url).unwrap_or("https://github.com");
     let expanded_url = format!("{origin}/{}/releases/expanded_assets/{tag}", config.repo);
     let (eresp, _) = get_following_allowed_redirects(
@@ -1618,35 +1909,19 @@ async fn try_layer_html(
     )
     .await?;
     let assets_html = if eresp.status().is_success() {
-        eresp.text().await.map_err(|e| e.to_string())?
+        read_bounded_text(eresp, MAX_METADATA_BYTES).await?
     } else {
         html_body
     };
 
     let links = extract_download_links(&assets_html, origin, &tag);
     let (_, arch) = target_os_arch();
-    let mut ranked: Vec<(u8, u8, String, String, AssetKind)> = links
-        .iter()
-        .filter_map(|(name, href)| {
-            let kind = updater::classify_asset_name(name)?;
-            if !is_kind_supported_on_current_os(kind) {
-                return None;
-            }
-            let arch_score = updater::arch_match_score(name, arch)?;
-            Some((
-                kind_priority(kind),
-                arch_score,
-                name.clone(),
-                href.clone(),
-                kind,
-            ))
-        })
-        .collect();
-    ranked.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-    let (_, _, chosen_name, chosen_url, kind) = ranked
-        .into_iter()
-        .next()
-        .ok_or_else(|| "No matching download link in HTML fallback".to_owned())?;
+    let prefer_signed = requires_signed_bundle(config);
+    let ((chosen_name, chosen_url), kind) =
+        select_ranked_asset(&links, |(name, _)| name.as_str(), arch, prefer_signed)
+            .ok_or_else(|| "No matching download link in HTML fallback".to_owned())?;
+    let chosen_name = chosen_name.clone();
+    let chosen_url = chosen_url.clone();
     validate_url_origin(&chosen_url, allow_custom, custom)?;
 
     let (_, sums_url) = links
@@ -1659,14 +1934,14 @@ async fn try_layer_html(
     if !sresp.status().is_success() {
         return Err(format!("SHA256SUMS.txt HTTP {}", sresp.status().as_u16()));
     }
-    let sums_text = sresp.text().await.map_err(|e| e.to_string())?;
+    let sums_text = read_bounded_text(sresp, MAX_CHECKSUMS_BYTES).await?;
     let sha256 = updater::parse_sha256_sums(&sums_text, &chosen_name)
         .ok_or_else(|| format!("Checksum missing for {chosen_name}"))?;
 
     Ok(Some(UpdateCandidate {
         version: tag.trim_start_matches(['v', 'V']).to_owned(),
         current: current_str.to_owned(),
-        notes: String::new(),
+        notes,
         pub_date: None,
         asset_name: chosen_name,
         download_url: chosen_url,
@@ -1796,11 +2071,19 @@ fn next_staging_dir(base_parent: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-struct DirCleanup(PathBuf);
+struct DirCleanup(Option<PathBuf>);
+
+impl DirCleanup {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for DirCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
     }
 }
 
@@ -1808,7 +2091,7 @@ fn perform_platform_install(
     config: &UpdateConfig,
     candidate: &UpdateCandidate,
     archive_path: &Path,
-) -> Result<Box<dyn FnOnce() + Send>, String> {
+) -> Result<Box<dyn FnOnce() -> Result<(), String> + Send>, String> {
     #[cfg(target_os = "macos")]
     {
         install_macos(config, candidate, archive_path)
@@ -1827,7 +2110,11 @@ fn perform_platform_install(
 #[cfg(target_os = "macos")]
 fn verify_dir_writable(dir: &Path) -> Result<(), String> {
     let pid = std::process::id();
-    let probe = dir.join(format!(".kit-write-probe-{pid}"));
+    let seq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = dir.join(format!(".kit-write-probe-{pid}-{seq}"));
     match std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -1850,10 +2137,11 @@ fn install_macos(
     config: &UpdateConfig,
     candidate: &UpdateCandidate,
     archive_path: &Path,
-) -> Result<Box<dyn FnOnce() + Send>, String> {
+) -> Result<Box<dyn FnOnce() -> Result<(), String> + Send>, String> {
     use std::os::unix::process::CommandExt;
 
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let raw_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
     let current_app = find_enclosing_app_bundle(&exe).ok_or_else(|| {
         "Current process is not running inside an installed .app bundle".to_owned()
     })?;
@@ -1868,7 +2156,7 @@ fn install_macos(
 
     let parent_updates = archive_path.parent().unwrap_or_else(|| Path::new("/tmp"));
     let stage = next_staging_dir(parent_updates)?;
-    let _cleanup = DirCleanup(stage.clone());
+    let mut cleanup = DirCleanup(Some(stage.clone()));
     let unpack = stage.join("unpack");
     std::fs::create_dir_all(&unpack).map_err(|e| e.to_string())?;
 
@@ -1934,7 +2222,12 @@ fn install_macos(
             .file_name()
             .unwrap_or_else(|| std::ffi::OsStr::new(config.bundle_name)),
     );
-    swap_app_bundle_atomically(&staged_app, &current_app, &backup_app)?;
+    if let Err(err) = swap_app_bundle_atomically(&staged_app, &current_app, &backup_app) {
+        if !current_app.exists() && backup_app.exists() {
+            cleanup.disarm();
+        }
+        return Err(err);
+    }
 
     let pid = std::process::id().to_string();
     let relaunch_target = current_app;
@@ -1951,7 +2244,9 @@ fn install_macos(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
         cmd.process_group(0);
-        let _ = cmd.spawn();
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed spawning macOS relaunch helper: {e}"))
     }))
 }
 
@@ -2107,8 +2402,12 @@ fn swap_app_bundle_atomically(staged: &Path, target: &Path, backup: &Path) -> Re
             .map_err(|e| format!("Failed moving current bundle to backup: {e}"))?;
     }
     if let Err(err) = std::fs::rename(staged, target) {
-        if backup.exists() {
-            let _ = std::fs::rename(backup, target);
+        let rb_res = backup.exists().then(|| std::fs::rename(backup, target));
+        if let Some(Err(rb_err)) = rb_res {
+            return Err(format!(
+                "Failed installing updated bundle ({err}); rollback also failed ({rb_err}); backup preserved at {}",
+                backup.display()
+            ));
         }
         return Err(format!("Failed installing updated bundle: {err}"));
     }
@@ -2119,7 +2418,7 @@ fn swap_app_bundle_atomically(staged: &Path, target: &Path, backup: &Path) -> Re
 fn install_windows(
     candidate: &UpdateCandidate,
     archive_path: &Path,
-) -> Result<Box<dyn FnOnce() + Send>, String> {
+) -> Result<Box<dyn FnOnce() -> Result<(), String> + Send>, String> {
     use crate::kit::{lifecycle, windows};
     use std::os::windows::process::CommandExt;
 
@@ -2162,7 +2461,7 @@ if ($proc -and $proc.ExitCode -eq 0) {
   Start-Process -FilePath $relaunch
 }
 "#;
-        let _ = std::process::Command::new("powershell.exe")
+        std::process::Command::new("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -2177,7 +2476,9 @@ if ($proc -and $proc.ExitCode -eq 0) {
             .arg(&install_dir)
             .arg(installer_kind)
             .creation_flags(0x0800_0000)
-            .spawn();
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed spawning Windows update helper: {e}"))
     }))
 }
 
@@ -2532,5 +2833,263 @@ mod tests {
         assert!(
             matches!(res, UpdateState::Available { ref version, ref sha256, .. } if version == "0.2.0" && sha256 == &payload_sha)
         );
+    }
+
+    #[tokio::test]
+    async fn silent_check_preserves_paused_ready_and_previous_state() {
+        let mgr = ManagerState::new(dummy_config());
+        let endpoints = EndpointConfig {
+            manifest_url: Some("http://127.0.0.1:9/latest.json".into()),
+            api_url: Some("http://127.0.0.1:9/api/latest".into()),
+            html_url: Some("http://127.0.0.1:9/releases/latest".into()),
+            allow_custom_origin: true,
+        };
+        let sink: StateSink = Arc::new(|_| {});
+
+        {
+            let mut guard = mgr.inner.lock().await;
+            guard.state = UpdateState::UpToDate {
+                current: "0.1.0".into(),
+                checked_at: 100,
+            };
+        }
+        let after_silent_err =
+            check_for_updates_with_sink(&mgr, &endpoints, "0.1.0", None, true, Arc::clone(&sink))
+                .await;
+        assert!(matches!(after_silent_err, UpdateState::UpToDate { checked_at: 100, .. }));
+
+        for protected in [
+            UpdateState::Paused {
+                version: "0.2.0".into(),
+                downloaded: 128,
+                total: Some(512),
+                asset_name: "app.dmg".into(),
+            },
+            UpdateState::Ready {
+                version: "0.2.0".into(),
+                size: 512,
+                notes: String::new(),
+                pub_date: None,
+                asset_name: "app.dmg".into(),
+                release_url: String::new(),
+            },
+        ] {
+            {
+                let mut guard = mgr.inner.lock().await;
+                guard.state = protected.clone();
+            }
+            let res = check_for_updates_with_sink(
+                &mgr,
+                &endpoints,
+                "0.1.0",
+                None,
+                false,
+                Arc::clone(&sink),
+            )
+            .await;
+            assert_eq!(res, protected);
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_check_does_not_clobber_concurrent_download() {
+        let (asset_name, _) = test_archive_name_and_key();
+        let payload = vec![b'C'; 32 * 1024];
+        let payload_sha = sha256_hex(&payload);
+        let asset_owned = asset_name.to_owned();
+        let payload_clone = payload.clone();
+
+        let slow_check = Arc::new(tokio::sync::Notify::new());
+        let slow_check_wait = Arc::clone(&slow_check);
+        let check_entered = Arc::new(tokio::sync::Notify::new());
+        let check_entered_tx = Arc::clone(&check_entered);
+        let req_count = Arc::new(AtomicU64::new(0));
+        let req_count_h = Arc::clone(&req_count);
+
+        let base_ref = Arc::new(Mutex::new(String::new()));
+        let base_for_handler = Arc::clone(&base_ref);
+        let sha_h = payload_sha.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let base_for_handler = Arc::clone(&base_for_handler);
+                let slow_check_wait = Arc::clone(&slow_check_wait);
+                let check_entered_tx = Arc::clone(&check_entered_tx);
+                let req_count_h = Arc::clone(&req_count_h);
+                let asset_owned = asset_owned.clone();
+                let payload_clone = payload_clone.clone();
+                let sha_h = sha_h.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let base = base_for_handler.lock().await.clone();
+                    let (code, body) = if path == "/latest.json" {
+                        let c = req_count_h.fetch_add(1, Ordering::SeqCst);
+                        if c == 1 {
+                            check_entered_tx.notify_one();
+                            slow_check_wait.notified().await;
+                            (200, br#"{"version":"0.1.0","platforms":{}}"#.to_vec())
+                        } else {
+                            (
+                                200,
+                                format!(
+                                    r#"{{"version":"0.2.0","platforms":{{"darwin-aarch64":{{"url":"{base}/dl/{asset_owned}","sha256":"{sha_h}","size":{}}},"darwin-x86_64":{{"url":"{base}/dl/{asset_owned}","sha256":"{sha_h}","size":{}}},"windows-x86_64":{{"url":"{base}/dl/{asset_owned}","sha256":"{sha_h}","size":{}}}}}}}"#,
+                                    payload_clone.len(),
+                                    payload_clone.len(),
+                                    payload_clone.len()
+                                )
+                                .into_bytes(),
+                            )
+                        }
+                    } else if path == format!("/dl/{asset_owned}") {
+                        (200, payload_clone)
+                    } else {
+                        (404, Vec::new())
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        *base_ref.lock().await = base_url.clone();
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "tauri_kit_concurrent_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mgr = ManagerState::new(dummy_config());
+        let endpoints = EndpointConfig {
+            manifest_url: Some(format!("{base_url}/latest.json")),
+            api_url: Some(format!("{base_url}/api/latest")),
+            html_url: Some(format!("{base_url}/releases/latest")),
+            allow_custom_origin: true,
+        };
+        let sink: StateSink = Arc::new(|_| {});
+
+        let first = check_for_updates_with_sink(
+            &mgr,
+            &endpoints,
+            "0.1.0",
+            Some(&temp_dir),
+            false,
+            Arc::clone(&sink),
+        )
+        .await;
+        assert!(matches!(first, UpdateState::Available { .. }));
+
+        let mgr_bg = mgr.clone();
+        let endpoints_bg = endpoints.clone();
+        let sink_bg = Arc::clone(&sink);
+        let dir_bg = temp_dir.clone();
+        let silent_task = tokio::spawn(async move {
+            check_for_updates_with_sink(
+                &mgr_bg,
+                &endpoints_bg,
+                "0.1.0",
+                Some(&dir_bg),
+                true,
+                sink_bg,
+            )
+            .await
+        });
+
+        check_entered.notified().await;
+        start_download_with_sink(&mgr, &endpoints, temp_dir.clone(), Arc::clone(&sink))
+            .await
+            .unwrap();
+        slow_check.notify_one();
+        let _ = silent_task.await.unwrap();
+
+        let snap = mgr.snapshot().await;
+        assert!(
+            matches!(snap, UpdateState::Downloading { .. } | UpdateState::Ready { .. }),
+            "expected Downloading or Ready, got {snap:?}"
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn start_download_create_dir_error_preserves_available_state() {
+        let mgr = ManagerState::new(dummy_config());
+        let cand = UpdateCandidate {
+            version: "0.2.0".into(),
+            current: "0.1.0".into(),
+            notes: String::new(),
+            pub_date: None,
+            asset_name: "App_0.2.0.dmg".into(),
+            download_url: "https://github.com/Hxgh/tauri-kit/releases/download/v0.2.0/App_0.2.0.dmg".into(),
+            sha256: "a".repeat(64),
+            total: Some(1024),
+            release_url: "https://github.com/Hxgh/tauri-kit/releases/latest".into(),
+            kind: AssetKind::MacDmg,
+        };
+        {
+            let mut guard = mgr.inner.lock().await;
+            guard.state = available_state(&cand);
+            guard.candidate = Some(cand);
+        }
+        let blocker = std::env::temp_dir().join(format!(
+            "tauri_kit_file_blocker_{}",
+            std::process::id()
+        ));
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let res = start_download_with_sink(
+            &mgr,
+            &EndpointConfig::default(),
+            blocker.clone(),
+            Arc::new(|_| {}),
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(matches!(mgr.snapshot().await, UpdateState::Available { .. }));
+        let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn signed_asset_selection_skips_unsigned_assets() {
+        let (_, arch) = target_os_arch();
+        #[cfg(target_os = "macos")]
+        {
+            let assets = vec![
+                format!("App_0.2.0_{arch}-unsigned.app.tar.gz"),
+                format!("App_0.2.0_{arch}.dmg"),
+            ];
+            let picked = select_ranked_asset(&assets, |s| s.as_str(), arch, Some(true));
+            assert_eq!(picked.map(|(s, k)| (s.as_str(), k)), Some((assets[1].as_str(), AssetKind::MacDmg)));
+
+            let picked_unsigned = select_ranked_asset(&assets, |s| s.as_str(), arch, Some(false));
+            assert_eq!(
+                picked_unsigned.map(|(s, k)| (s.as_str(), k)),
+                Some((assets[0].as_str(), AssetKind::MacAppTarGz))
+            );
+        }
+        #[cfg(windows)]
+        {
+            let assets = vec![format!("App_0.2.0_{arch}-setup.exe"), format!("App_0.2.0_{arch}.msi")];
+            let picked = select_ranked_asset(&assets, |s| s.as_str(), arch, Some(true));
+            assert!(picked.is_some());
+        }
     }
 }

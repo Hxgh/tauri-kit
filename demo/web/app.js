@@ -1,14 +1,17 @@
-import { preferences, applyTheme } from "./kit/settings.js";
+import { preferences, applyTheme, applyHeaderStyle, resolveHeaderStyle } from "./kit/settings.js";
 import { translator, resolveLocale, interpolate } from "./kit/i18n.js";
 import {
   sections,
-  choiceMenu,
   keyboardEventToShortcut,
   formatShortcutParts,
   setupWindowChrome,
+  hardenDesktop,
   formatBytes,
   formatShortDate,
   renderReleaseNotes,
+  isActionableUpdateState,
+  getUpdatePercent,
+  startUpdateLifecycle,
 } from "./kit/panel.js";
 
 const tauri = window.__TAURI__;
@@ -16,7 +19,7 @@ const invoke = (cmd, args = {}) => tauri.core.invoke(cmd, args);
 const listen = (ev, cb) => tauri.event.listen(ev, cb);
 const appWin = tauri.window.getCurrentWindow();
 
-const RING_CIRC = 75.398;
+const RING_CIRC = 64.403;
 const RELEASES_URL = "https://github.com/Hxgh/tauri-kit/releases";
 
 const messages = {
@@ -29,12 +32,18 @@ const messages = {
     done: "完成",
     general: "常规",
     window: "窗口与启动",
+    lifecycleCardTitle: "窗口与启动",
     shortcut: "快捷键",
-    update: "自动更新",
+    aboutUpdates: "关于与更新",
+    update: "软件更新",
     theme: "外观",
     themeDesc: "切换浅色、深色或随系统变化",
     language: "语言",
     languageDesc: "立即同步界面文案、标题与托盘菜单",
+    headerStyle: "顶栏高度",
+    headerStyleDesc: "选择 52px 标准顶栏或 40px 紧凑顶栏",
+    headerStandard: "标准 (52px)",
+    headerCompact: "紧凑 (40px)",
     system: "跟随系统",
     light: "浅色",
     dark: "深色",
@@ -62,6 +71,7 @@ const messages = {
     shortcutActive: "已生效",
     shortcutConflict: "按键冲突",
     shortcutErrorConflict: "该快捷键已被系统或其他应用占用，已保留原有绑定。",
+    shortcutErrorConflictReason: "与「{reason}」冲突，已保留原有绑定。",
     shortcutErrorInvalid: "不支持的按键或修饰键状态（不支持 Esc 作为热键）。",
     shortcutFallbackNotice: "默认快捷键已被占用，已自动改用 {active}。",
     autoFallback: "默认快捷键冲突时自动回退",
@@ -107,12 +117,18 @@ const messages = {
     done: "Done",
     general: "General",
     window: "Window & Launch",
+    lifecycleCardTitle: "Window & Launch",
     shortcut: "Shortcuts",
+    aboutUpdates: "About & Updates",
     update: "Updates",
     theme: "Appearance",
     themeDesc: "Follow system or pin light/dark palette",
     language: "Language",
     languageDesc: "Switches app title, settings, and tray menu immediately",
+    headerStyle: "Titlebar Height",
+    headerStyleDesc: "Switch between 52px standard and 40px compact header",
+    headerStandard: "Standard (52px)",
+    headerCompact: "Compact (40px)",
     system: "Follow system",
     light: "Light",
     dark: "Dark",
@@ -140,6 +156,7 @@ const messages = {
     shortcutActive: "Active",
     shortcutConflict: "Conflict",
     shortcutErrorConflict: "Shortcut is occupied by macOS or another app; previous binding kept.",
+    shortcutErrorConflictReason: "Conflicts with {reason}; previous binding kept.",
     shortcutErrorInvalid: "Unsupported key or Escape cannot be bound as a global shortcut.",
     shortcutFallbackNotice: "Default shortcut was occupied; fell back to {active}.",
     autoFallback: "Auto-fallback on default conflict",
@@ -181,6 +198,7 @@ const messages = {
 const el = id => document.getElementById(id);
 const PREFS_KEY = "tauri-kit-preview-prefs";
 let prefs = preferences(JSON.parse(localStorage.getItem(PREFS_KEY) || "{}"), ["zh-CN", "en"]);
+prefs.header = resolveHeaderStyle(prefs.header);
 let backend = null;
 let recording = false;
 let recordingBlurCleanup = null;
@@ -220,19 +238,15 @@ function syncTitleAndLang(syncBackend = false) {
   for (const node of document.querySelectorAll("[data-t]")) {
     node.textContent = t(node.dataset.t);
   }
-  el("themeTool").setAttribute("aria-label", t("theme"));
-  el("langTool").setAttribute("aria-label", t("language"));
   el("open").setAttribute("aria-label", t("settingsTitle"));
+  el("open").setAttribute("title", t("settingsTitle"));
   el("updateTrigger").setAttribute("aria-label", t("update"));
+  el("updateTrigger").setAttribute("title", t("update"));
+  el("updateCloseX").setAttribute("aria-label", t("close"));
 
-  for (const b of document.querySelectorAll("button[data-theme]")) {
-    b.setAttribute("aria-checked", String(b.dataset.theme === prefs.theme));
-  }
-  for (const b of document.querySelectorAll("button[data-lang]")) {
-    b.setAttribute("aria-checked", String(b.dataset.lang === prefs.language));
-  }
   el("themeSelect").value = prefs.theme;
   el("language").value = prefs.language;
+  el("headerSelect").value = resolveHeaderStyle(prefs.header);
 
   if (syncBackend) {
     void invoke("set_language", { language: locale }).catch(() => {});
@@ -258,6 +272,13 @@ function renderKeycaps(container, shortcutStr, emptyLabel) {
 
 function renderBackend() {
   if (!backend) return;
+  const nextHeader = resolveHeaderStyle(backend.header);
+  if (prefs.header !== nextHeader) {
+    prefs.header = nextHeader;
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  }
+  applyHeaderStyle(prefs.header);
+  el("headerSelect").value = prefs.header;
   el("versionPill").textContent = `v${backend.current_version}`;
   el("platformBadge").textContent = backend.platform === "windows" ? "Windows" : backend.platform === "macos" ? "macOS" : "Linux";
 
@@ -275,7 +296,7 @@ function renderBackend() {
   el("closeModeVal").textContent = backend.tray ? t("closeTray") : t("closeQuit");
 
   el("login").checked = backend.login;
-  el("login").disabled = !backend.autostart_supported && !backend.login;
+  el("login").disabled = !backend.autostart_supported;
   el("loginDesc").textContent = backend.autostart_supported ? t("autostartDesc") : t("autostartBlocked");
   el("loginVal").textContent = backend.autostart_supported
     ? (backend.login ? t("autostartActive") : t("autostartOff"))
@@ -305,7 +326,9 @@ function renderBackend() {
   } else if (sc.conflict && !sc.active) {
     statusEl.hidden = false;
     statusEl.dataset.tone = "warn";
-    statusEl.textContent = t("shortcutErrorConflict");
+    statusEl.textContent = sc.conflict_reason && sc.conflict_reason !== "occupied"
+      ? t("shortcutErrorConflictReason", { reason: sc.conflict_reason })
+      : t("shortcutErrorConflict");
   } else if (sc.requested && sc.active && sc.requested !== sc.active) {
     statusEl.hidden = false;
     statusEl.dataset.tone = "warn";
@@ -324,6 +347,7 @@ function renderUpdateState() {
   const ringFill = el("updateRingFill");
   const dot = el("updateDot");
 
+  btn.hidden = !isActionableUpdateState(u);
   btn.classList.remove("is-ready", "is-error", "is-paused");
   ringSvg.hidden = true;
   dot.hidden = true;
@@ -344,18 +368,28 @@ function renderUpdateState() {
     lastText = u.total ? formatBytes(u.total) : u.asset_name;
     dot.hidden = false;
   } else if (u.status === "downloading") {
-    const ratio = u.total ? Math.min(1, u.downloaded / u.total) : 0.25;
-    ringSvg.hidden = false;
-    ringFill.style.strokeDashoffset = String(RING_CIRC * (1 - ratio));
-    badgeText = `${Math.round(ratio * 100)}%`;
+    const pct = getUpdatePercent(u);
+    if (pct !== null) {
+      ringSvg.hidden = false;
+      ringFill.style.strokeDashoffset = String(RING_CIRC * (1 - pct / 100));
+      badgeText = `${pct}%`;
+    } else {
+      dot.hidden = false;
+      badgeText = formatBytes(u.downloaded) || "…";
+    }
     headline = t("downloadingHead");
     lastText = u.total ? `${formatBytes(u.downloaded)} / ${formatBytes(u.total)}` : formatBytes(u.downloaded);
   } else if (u.status === "paused") {
-    const ratio = u.total ? Math.min(1, u.downloaded / u.total) : 0.5;
+    const pct = getUpdatePercent(u);
     btn.classList.add("is-paused");
-    ringSvg.hidden = false;
-    ringFill.style.strokeDashoffset = String(RING_CIRC * (1 - ratio));
-    badgeText = `${Math.round(ratio * 100)}%`;
+    if (pct !== null) {
+      ringSvg.hidden = false;
+      ringFill.style.strokeDashoffset = String(RING_CIRC * (1 - pct / 100));
+      badgeText = `${pct}%`;
+    } else {
+      dot.hidden = false;
+      badgeText = formatBytes(u.downloaded) || "…";
+    }
     headline = t("pausedHead");
     lastText = u.total ? `${formatBytes(u.downloaded)} / ${formatBytes(u.total)}` : formatBytes(u.downloaded);
   } else if (u.status === "ready") {
@@ -375,6 +409,9 @@ function renderUpdateState() {
     lastText = u.message;
   }
 
+  const tip = btn.hidden ? t("update") : headline;
+  btn.setAttribute("aria-label", tip);
+  btn.setAttribute("title", tip);
   el("updateBadge").textContent = badgeText;
   el("updateHeadline").textContent = headline;
   el("last").textContent = lastText;
@@ -398,14 +435,15 @@ function renderUpdateModal() {
   linkBtn.onclick = () => void invoke("open_url", { url: u.release_url || RELEASES_URL });
 
   if (u.status === "downloading" && bodyEl.dataset.mode === "downloading") {
-    const pct = u.total ? Math.round((u.downloaded / u.total) * 100) : 0;
+    const pct = getUpdatePercent(u);
     const left = bodyEl.querySelector("[data-upd-bytes]");
     const right = bodyEl.querySelector("[data-upd-speed]");
     const fill = bodyEl.querySelector("[data-upd-fill]");
     if (left && right && fill) {
       left.textContent = u.total ? `${formatBytes(u.downloaded)} / ${formatBytes(u.total)}` : formatBytes(u.downloaded);
-      right.textContent = u.speed_bps ? `${formatBytes(u.speed_bps)}/s` : `${pct}%`;
-      fill.style.width = `${u.total ? pct : 35}%`;
+      right.textContent = u.speed_bps ? `${formatBytes(u.speed_bps)}/s` : (pct !== null ? `${pct}%` : "");
+      fill.classList.toggle("indeterminate", pct === null);
+      fill.style.width = pct !== null ? `${pct}%` : "";
       return;
     }
   }
@@ -480,7 +518,7 @@ function renderUpdateModal() {
     titleEl.textContent = isPaused ? t("pausedHead") : t("downloadingHead");
     badgeEl.textContent = `v${u.version}`;
     badgeEl.hidden = false;
-    const pct = u.total ? Math.round((u.downloaded / u.total) * 100) : 0;
+    const pct = getUpdatePercent(u);
     const box = document.createElement("div");
     box.className = "kit-progress-box";
     const meta = document.createElement("div");
@@ -490,14 +528,14 @@ function renderUpdateModal() {
     left.textContent = u.total ? `${formatBytes(u.downloaded)} / ${formatBytes(u.total)}` : formatBytes(u.downloaded);
     const right = document.createElement("span");
     right.dataset.updSpeed = "1";
-    right.textContent = !isPaused && u.speed_bps ? `${formatBytes(u.speed_bps)}/s` : `${pct}%`;
+    right.textContent = !isPaused && u.speed_bps ? `${formatBytes(u.speed_bps)}/s` : (pct !== null ? `${pct}%` : "");
     meta.append(left, right);
     const track = document.createElement("div");
     track.className = "kit-progress-track";
     const fill = document.createElement("div");
     fill.dataset.updFill = "1";
-    fill.className = "kit-progress-fill";
-    fill.style.width = `${u.total ? pct : 35}%`;
+    fill.className = !isPaused && pct === null ? "kit-progress-fill indeterminate" : "kit-progress-fill";
+    fill.style.width = pct !== null ? `${pct}%` : (isPaused ? "0%" : "");
     track.append(fill);
     box.append(meta, track);
     bodyEl.append(box);
@@ -585,6 +623,28 @@ async function triggerCheckUpdate(openModal = true) {
   }
 }
 
+function handleShortcutError(err) {
+  const msg = String(err);
+  const prefix = "conflict:";
+  shortcutFeedback = {
+    tone: "error",
+    text: msg.startsWith(prefix)
+      ? t("shortcutErrorConflictReason", { reason: msg.slice(prefix.length) })
+      : msg.includes("conflict")
+        ? t("shortcutErrorConflict")
+        : t("shortcutErrorInvalid"),
+  };
+  renderBackend();
+  void invoke("get_state")
+    .then(s => {
+      if (s && backend) {
+        backend.shortcut = s.shortcut;
+        renderBackend();
+      }
+    })
+    .catch(() => {});
+}
+
 function stopRecording(notifyBackend = true) {
   if (!recording) return;
   recording = false;
@@ -632,14 +692,7 @@ function startRecording() {
           shortcutFeedback = null;
           renderBackend();
         })
-        .catch(err => {
-          const msg = String(err);
-          shortcutFeedback = {
-            tone: "error",
-            text: msg.includes("conflict") ? t("shortcutErrorConflict") : t("shortcutErrorInvalid"),
-          };
-          renderBackend();
-        });
+        .catch(handleShortcutError);
     }
   };
 
@@ -681,18 +734,19 @@ function openSettingsAt(sectionId) {
   }
 }
 
-// Wire theme & language controls
-for (const b of document.querySelectorAll("button[data-theme]")) {
-  b.onclick = () => setTheme(b.dataset.theme);
-}
-for (const b of document.querySelectorAll("button[data-lang]")) {
-  b.onclick = () => setLanguage(b.dataset.lang);
-}
+// Wire theme, language & header controls
 el("themeSelect").onchange = e => setTheme(e.target.value);
 el("language").onchange = e => setLanguage(e.target.value);
+el("headerSelect").onchange = e => {
+  const style = resolveHeaderStyle(e.target.value);
+  prefs.header = style;
+  localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  applyHeaderStyle(style);
+  void invoke("set_header", { style })
+    .then(next => { backend = next; renderBackend(); })
+    .catch(err => showToast(String(err)));
+};
 
-choiceMenu(el("themeTool"), el("colors"));
-choiceMenu(el("langTool"), el("languages"));
 sections(el("panel"));
 
 // Wire dialogs & navigation
@@ -788,14 +842,11 @@ el("keyBtn").onclick = () => {
 el("shortcutMenu").onchange = e => {
   const action = e.target.value;
   e.target.value = "";
-  stopRecording(true);
+  stopRecording(!action);
   if (action === "restore") {
     void invoke("restore_default_shortcut")
       .then(next => { backend = next; shortcutFeedback = null; renderBackend(); })
-      .catch(() => {
-        shortcutFeedback = { tone: "error", text: t("shortcutErrorConflict") };
-        renderBackend();
-      });
+      .catch(handleShortcutError);
   } else if (action === "clear") {
     void invoke("set_shortcut", { value: "" })
       .then(next => { backend = next; shortcutFeedback = null; renderBackend(); })
@@ -808,6 +859,7 @@ setupWindowChrome(el("topbar"), {
   minimize: () => appWin.minimize(),
   toggleMaximize: () => appWin.toggleMaximize(),
   isMaximized: () => appWin.isMaximized(),
+  isFullscreen: () => appWin.isFullscreen(),
   close: () => appWin.close(),
   onResized: cb => appWin.onResized(cb),
   onFocusChanged: cb => appWin.onFocusChanged(({ payload }) => cb(payload)),
@@ -815,13 +867,13 @@ setupWindowChrome(el("topbar"), {
   onSnapState: cb => listen("win-max-state", ({ payload }) => cb(payload)),
 }, document.querySelector("[data-win-controls]"));
 
+hardenDesktop();
+
 // React to backend events & system changes
 window.addEventListener("languagechange", () => {
   syncTitleAndLang(true);
   renderBackend();
 });
-window.addEventListener("pagehide", () => stopRecording(true), { once: true });
-
 void listen("window-size-changed", ({ payload }) => {
   if (backend && payload) {
     backend.window_size = payload;
@@ -829,16 +881,36 @@ void listen("window-size-changed", ({ payload }) => {
   }
 });
 
-void listen("kit-update-state", ({ payload }) => {
-  if (backend && payload) {
+applyTheme(prefs.theme);
+applyHeaderStyle(prefs.header);
+syncTitleAndLang(true);
+
+let pendingUpdate = null;
+const stopUpdateLifecycle = startUpdateLifecycle({
+  getState: () => invoke("get_state").then(next => {
+    if (!next) return null;
+    const prevUpdate = backend ? backend.update : pendingUpdate;
+    pendingUpdate = null;
+    backend = prevUpdate ? { ...next, update: prevUpdate } : next;
+    renderBackend();
+    return next.update;
+  }),
+  check: silent => invoke("check_update", { silent }),
+  subscribe: cb => listen("kit-update-state", ({ payload }) => {
+    if (payload) cb(payload);
+  }),
+  onState: payload => {
+    if (!payload) return;
+    if (!backend) {
+      pendingUpdate = payload;
+      return;
+    }
     backend.update = payload;
     renderUpdateState();
-  }
+  },
 });
 
-applyTheme(prefs.theme);
-syncTitleAndLang(true);
-void invoke("get_state").then(next => {
-  backend = next;
-  renderBackend();
-});
+window.addEventListener("pagehide", () => {
+  stopRecording(true);
+  stopUpdateLifecycle();
+}, { once: true });

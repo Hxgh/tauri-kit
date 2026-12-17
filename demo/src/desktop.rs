@@ -1,9 +1,9 @@
 use crate::kit::hotkey::{ShortcutRuntime, ShortcutStatus};
 use crate::kit::shell::{DesktopConfig, ShellState, WindowSizeSnapshot};
-use crate::kit::update::{self, ManagerState, UpdateConfig, UpdateState};
+use crate::kit::update::{self, ErrorStage, ManagerState, UpdateConfig, UpdateState};
 use crate::kit::{lifecycle, macos, windows};
+use crate::mock_update::MockUpdate;
 use serde::{Deserialize, Serialize};
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::image::Image;
@@ -24,10 +24,16 @@ pub struct StoredPrefs {
     pub login: bool,
     #[serde(default = "default_lang")]
     pub language: String,
+    #[serde(default = "default_header")]
+    pub header: String,
 }
 
 fn default_lang() -> String {
     "zh".to_owned()
+}
+
+fn default_header() -> String {
+    "standard".to_owned()
 }
 
 #[derive(Serialize, Clone)]
@@ -35,6 +41,7 @@ pub struct AppSnapshot {
     pub tray: bool,
     pub auto: bool,
     pub login: bool,
+    pub header: String,
     pub autostart_supported: bool,
     pub platform: &'static str,
     pub current_version: String,
@@ -51,6 +58,7 @@ pub struct DesktopCtx {
     shell: Arc<ShellState>,
     hotkey: Arc<ShortcutRuntime>,
     updater: ManagerState,
+    mock: Option<MockUpdate>,
 }
 
 fn platform_name() -> &'static str {
@@ -111,13 +119,15 @@ fn apply_login_os(enabled: bool) -> Result<bool, String> {
 }
 
 fn reconcile_login_os(desired: bool, allowed: bool) -> bool {
+    if !allowed {
+        return desired;
+    }
     let exe = std::env::current_exe().ok();
-    let effective_desired = desired && allowed;
     #[cfg(target_os = "macos")]
     {
         macos::reconcile_launch_agent(
             LAUNCH_AGENT_LABEL,
-            effective_desired,
+            desired,
             exe.as_deref(),
             &["--autostart"],
         )
@@ -126,25 +136,32 @@ fn reconcile_login_os(desired: bool, allowed: bool) -> bool {
     {
         windows::reconcile_run_key(
             WINDOWS_RUN_NAME,
-            effective_desired,
+            desired,
             exe.as_deref(),
             &["--autostart"],
         )
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = (effective_desired, exe);
+        let _ = (desired, exe);
         false
     }
 }
 
 pub fn setup(
     app: &AppHandle,
-    instance_listener: Option<TcpListener>,
+    instance: Option<lifecycle::SingleInstance>,
     autostart_launch: bool,
-    instance_magic: &'static str,
+    mock_dir: Option<PathBuf>,
 ) -> tauri::Result<()> {
-    let cfg_dir = app.path().app_config_dir()?;
+    let mock = mock_dir
+        .map(MockUpdate::start)
+        .transpose()
+        .map_err(tauri::Error::Io)?;
+    let cfg_dir = match &mock {
+        Some(m) => m.config_dir.clone(),
+        None => app.path().app_config_dir()?,
+    };
     let prefs_path = cfg_dir.join("settings.json");
     let bounds_path = cfg_dir.join("window.json");
 
@@ -157,12 +174,14 @@ pub fn setup(
             key: DEFAULT_SHORTCUT.to_owned(),
             login: false,
             language: default_lang(),
+            header: default_header(),
         });
 
     let current_exe = std::env::current_exe().ok();
-    let autostart_allowed = current_exe
-        .as_deref()
-        .is_some_and(lifecycle::is_valid_installed_exe);
+    let autostart_allowed = mock.is_none()
+        && current_exe
+            .as_deref()
+            .is_some_and(lifecycle::is_valid_installed_exe);
     prefs.login = reconcile_login_os(prefs.login, autostart_allowed);
 
     let (show_txt, quit_txt, tip_txt) = localized_tray_labels(&prefs.language);
@@ -182,6 +201,7 @@ pub fn setup(
         prefs.tray,
         bounds_path,
     );
+    shell.with_compact_header(prefs.header == "compact");
 
     let tray_icon = Image::from_bytes(include_bytes!("../icons/tray-template.png"))?;
     shell.setup_tray(
@@ -192,8 +212,12 @@ pub fn setup(
         Some(quit_txt),
     )?;
 
-    if let Ok(updates_dir) = update::updates_dir(app) {
-        update::cleanup_updates_dir(&updates_dir, &app.package_info().version.to_string());
+    let updates_dir = mock
+        .as_ref()
+        .map(|m| m.updates_dir.clone())
+        .or_else(|| update::updates_dir(app).ok());
+    if let Some(dir) = updates_dir {
+        update::cleanup_updates_dir(&dir, &app.package_info().version.to_string());
     }
     let updater = ManagerState::new(UpdateConfig {
         repo: "Hxgh/tauri-kit",
@@ -219,20 +243,20 @@ pub fn setup(
     }
     save_prefs(&prefs_path, &prefs);
 
-    if let Some(listener) = instance_listener {
-        let app_for_focus = app.clone();
-        let shell_for_focus = Arc::clone(&shell);
-        lifecycle::spawn_focus_loop(listener, instance_magic, move || {
-            let _ = shell_for_focus.open_or_focus(&app_for_focus);
-        });
-    }
-
     let explicit_open = !autostart_launch;
     if lifecycle::show_on_launch(autostart_launch, prefs.tray, explicit_open) {
         shell.open_or_focus(app)?;
     } else {
         #[cfg(target_os = "macos")]
         let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+
+    if let Some(instance) = instance {
+        let app_for_focus = app.clone();
+        let shell_for_focus = Arc::clone(&shell);
+        instance.attach_focus(move || {
+            let _ = shell_for_focus.open_or_focus(&app_for_focus);
+        });
     }
 
     app.manage(DesktopCtx {
@@ -243,6 +267,7 @@ pub fn setup(
         shell,
         hotkey,
         updater,
+        mock,
     });
     Ok(())
 }
@@ -250,16 +275,23 @@ pub fn setup(
 pub fn handle_run_event(app: &AppHandle, event: &RunEvent) {
     if let Some(ctx) = app.try_state::<DesktopCtx>() {
         ctx.shell.handle_run_event(app, event);
+        if let Some(mock) = ctx.mock.as_ref().filter(|_| matches!(event, RunEvent::Exit)) {
+            mock.cleanup();
+        }
     }
 }
 
 async fn make_snapshot(app: &AppHandle, ctx: &DesktopCtx) -> AppSnapshot {
     let prefs = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let update = ctx.updater.snapshot().await;
+    let update = match &ctx.mock {
+        Some(mock) if mock.is_installed() => mock.up_to_date_state(),
+        _ => ctx.updater.snapshot().await,
+    };
     AppSnapshot {
         tray: prefs.tray,
         auto: prefs.auto,
         login: prefs.login,
+        header: prefs.header,
         autostart_supported: ctx.autostart_allowed,
         platform: platform_name(),
         current_version: app.package_info().version.to_string(),
@@ -346,6 +378,28 @@ pub async fn set_language(
     ctx.shell
         .update_tray_labels(&app, show_txt, quit_txt, Some(tip_txt));
     Ok(())
+}
+
+#[tauri::command]
+pub async fn set_header(
+    app: AppHandle,
+    ctx: State<'_, DesktopCtx>,
+    style: String,
+) -> Result<AppSnapshot, String> {
+    let normalized = if style == "compact" {
+        "compact"
+    } else {
+        "standard"
+    };
+    ctx.shell
+        .set_compact_header(&app, normalized == "compact")
+        .map_err(|e| e.to_string())?;
+    {
+        let mut guard = ctx.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.header = normalized.to_owned();
+        save_prefs(&ctx.prefs_path, &guard);
+    }
+    Ok(make_snapshot(&app, &ctx).await)
 }
 
 #[tauri::command]
@@ -438,6 +492,25 @@ pub async fn check_update(
     ctx: State<'_, DesktopCtx>,
     silent: bool,
 ) -> Result<UpdateState, String> {
+    if let Some(mock) = &ctx.mock {
+        if mock.is_installed() {
+            let state = mock.up_to_date_state();
+            if !silent {
+                let sink = update::tauri_state_sink(&app);
+                sink(&state);
+            }
+            return Ok(state);
+        }
+        return Ok(update::check_for_updates_with_sink(
+            &ctx.updater,
+            &mock.endpoints,
+            &app.package_info().version.to_string(),
+            Some(&mock.updates_dir),
+            silent,
+            update::tauri_state_sink(&app),
+        )
+        .await);
+    }
     Ok(update::check_for_updates(&app, &ctx.updater, silent).await)
 }
 
@@ -446,6 +519,15 @@ pub async fn download_update(
     app: AppHandle,
     ctx: State<'_, DesktopCtx>,
 ) -> Result<UpdateState, String> {
+    if let Some(mock) = &ctx.mock {
+        return update::start_download_with_sink(
+            &ctx.updater,
+            &mock.endpoints,
+            mock.updates_dir.clone(),
+            update::tauri_state_sink(&app),
+        )
+        .await;
+    }
     update::start_download(&app, &ctx.updater).await
 }
 
@@ -462,6 +544,14 @@ pub async fn cancel_update(
     app: AppHandle,
     ctx: State<'_, DesktopCtx>,
 ) -> Result<UpdateState, String> {
+    if let Some(mock) = &ctx.mock {
+        return Ok(update::cancel_download_with_sink(
+            &ctx.updater,
+            Some(&mock.updates_dir),
+            update::tauri_state_sink(&app),
+        )
+        .await);
+    }
     Ok(update::cancel_download(&app, &ctx.updater).await)
 }
 
@@ -470,5 +560,38 @@ pub async fn install_update(
     app: AppHandle,
     ctx: State<'_, DesktopCtx>,
 ) -> Result<UpdateState, String> {
+    if let Some(mock) = &ctx.mock {
+        let (version, asset_name) = match ctx.updater.snapshot().await {
+            UpdateState::Ready {
+                version,
+                asset_name,
+                ..
+            } => (version, asset_name),
+            _ => return Err("No downloaded update is ready to install".to_owned()),
+        };
+        let sink = update::tauri_state_sink(&app);
+        sink(&UpdateState::Installing {
+            version: version.clone(),
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        return match mock.verify_cached_and_mark_installed(&asset_name) {
+            Ok(done) => {
+                sink(&done);
+                Ok(done)
+            }
+            Err(msg) => {
+                let err = UpdateState::Error {
+                    stage: ErrorStage::Install,
+                    message: msg.clone(),
+                    version: Some(version),
+                    downloaded: None,
+                    total: None,
+                    asset_name: Some(asset_name),
+                };
+                sink(&err);
+                Err(msg)
+            }
+        };
+    }
     update::install_update(&app, &ctx.updater).await
 }

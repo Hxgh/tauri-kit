@@ -12,6 +12,7 @@ mod kit {
     pub mod window;
     pub mod windows;
 }
+mod mock_update;
 
 const SINGLE_INSTANCE_MAGIC: &str = "tauri-kit-preview-focus";
 
@@ -34,20 +35,31 @@ fn instance_port_file() -> std::path::PathBuf {
 }
 
 fn main() {
-    let Some(listener) =
-        kit::lifecycle::acquire_single_instance(&instance_port_file(), SINGLE_INSTANCE_MAGIC)
+    let mock_dir = mock_update::enabled_from_env().then(|| {
+        std::env::temp_dir().join(format!("io.hxgh.taurikit.preview.mock-{}", std::process::id()))
+    });
+    let port_file = mock_dir
+        .as_ref()
+        .map(|d| d.join("instance.port"))
+        .unwrap_or_else(instance_port_file);
+
+    let Some(instance) = kit::lifecycle::SingleInstance::acquire(&port_file, SINGLE_INSTANCE_MAGIC)
     else {
         return;
     };
 
     let autostart_launch = std::env::args().any(|a| a == "--autostart");
-    let listener = std::sync::Mutex::new(Some(listener));
+    let mock_dir_for_setup = mock_dir.clone();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(move |app| {
-            let taken = listener.lock().ok().and_then(|mut g| g.take());
-            desktop::setup(app.handle(), taken, autostart_launch, SINGLE_INSTANCE_MAGIC)?;
+            desktop::setup(
+                app.handle(),
+                Some(instance.clone()),
+                autostart_launch,
+                mock_dir_for_setup.clone(),
+            )?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -56,6 +68,7 @@ fn main() {
             desktop::set_auto_fallback,
             desktop::set_login,
             desktop::set_language,
+            desktop::set_header,
             desktop::shortcut_recording,
             desktop::set_shortcut,
             desktop::restore_default_shortcut,
