@@ -318,6 +318,17 @@ test("独立 Rust 项目验证窗口、启动、快捷键解析与更新策略",
   }
 });
 
+test("深浅两套界面只给语义状态留色", () => {
+  const theme = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/theme.css"), "utf8");
+  assert.match(theme, /accent-color: var\(--kit-text\)/);
+  assert.match(theme, /::selection\s*\{[^}]*var\(--kit-text\)/);
+  const neutral = theme.replace(/--kit-(?:good|warn|bad|win-close):[^;]+;/g, "");
+  for (const [hex, value] of neutral.toLowerCase().matchAll(/#([\da-f]{3,8})\b/g)) {
+    const [r, g, b] = value.length <= 4 ? value : value.match(/../g);
+    assert(r === g && g === b, `${hex} 不是中性色`);
+  }
+});
+
 test("示例权限、紧凑顶栏与无拟物化约束", () => {
   const conf = JSON.parse(readFileSync(join(import.meta.dirname, "demo/tauri.conf.json"), "utf8"));
   const perms = conf.app.security.capabilities.flatMap(c => c.permissions);
