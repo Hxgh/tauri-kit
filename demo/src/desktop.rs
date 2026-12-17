@@ -294,7 +294,10 @@ async fn make_snapshot(app: &AppHandle, ctx: &DesktopCtx) -> AppSnapshot {
         header: prefs.header,
         autostart_supported: ctx.autostart_allowed,
         platform: platform_name(),
-        current_version: app.package_info().version.to_string(),
+        current_version: match &update {
+            UpdateState::UpToDate { current, .. } => current.clone(),
+            _ => app.package_info().version.to_string(),
+        },
         window_size: ctx.shell.current_size(),
         shortcut: ctx.hotkey.status(),
         update,

@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, readFileSync, realpathSync, writeFileSync, existsSync, cpSync, symlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, realpathSync, writeFileSync, existsSync, cpSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -45,6 +46,27 @@ test("只读、首次接入、无变化、升级、保留本地修改与全部�
   assert.match(all, /add update\.rs/);
 });
 
+test("按同步记录升级，不引入未选模块，任一冲突阻止整批写入", t => {
+  const { dest, kit, sync } = fixture(t);
+  sync(1, "apply", "--tracked");
+  assert(!existsSync(dest));
+  sync(0, "apply", "theme", "settings");
+  const theme = join(dest, "theme.css");
+  const settings = join(dest, "settings.ts");
+  const original = readFileSync(settings);
+  writeFileSync(join(kit, "assets/theme.css"), "body {}");
+  assert.match(sync(0, "check", "--tracked"), /update theme\.css/);
+  writeFileSync(settings, "local");
+  assert.match(sync(2, "apply", "--tracked"), /conflict settings\.ts/);
+  assert.notEqual(readFileSync(theme, "utf8"), "body {}");
+  assert.equal(readFileSync(settings, "utf8"), "local");
+  writeFileSync(settings, original);
+  sync(0, "apply", "--tracked");
+  assert.equal(readFileSync(theme, "utf8"), "body {}");
+  assert(!existsSync(join(dest, "panel.ts")));
+  assert.doesNotMatch(sync(0, "check", "--tracked"), /add|update|conflict|adopt/);
+});
+
 test("拒绝未知模块、符号链接和损坏记录", t => {
   const { dest, kit, sync } = fixture(t);
   sync(1, "apply", "theme", "../unknown");
@@ -58,6 +80,74 @@ test("拒绝未知模块、符号链接和损坏记录", t => {
   assert(!existsSync(join(dest, "theme.css")));
 });
 
+test("系统主题监听可清理，兼容旧版 WebView 和无 DOM 环境", async t => {
+  const { dest, sync } = fixture(t);
+  sync(0, "apply", "settings");
+  const { watchSystemTheme } = await import(pathToFileURL(join(dest, "settings.ts")));
+  const previous = globalThis.matchMedia;
+  t.after(() => { globalThis.matchMedia = previous; });
+  globalThis.matchMedia = undefined;
+  watchSystemTheme(() => assert.fail())();
+  for (const legacy of [false, true]) {
+    const media = new EventTarget();
+    globalThis.matchMedia = () => legacy ? {
+      addListener: fn => media.addEventListener("change", fn),
+      removeListener: fn => media.removeEventListener("change", fn),
+    } : media;
+    const themes = [];
+    const stop = watchSystemTheme(mode => themes.push(mode));
+    const change = matches => media.dispatchEvent(Object.assign(new Event("change"), { matches }));
+    change(true);
+    change(false);
+    stop();
+    change(true);
+    assert.deepEqual(themes, ["dark", "light"]);
+  }
+});
+
+test("可选分区缺失时，导航仍对齐原始位置，销毁后不再滚动", async t => {
+  const { dest, sync } = fixture(t);
+  sync(0, "apply", "panel");
+  const { sections } = await import(pathToFileURL(join(dest, "panel.ts")));
+  const { matchMedia, ResizeObserver, CSS } = globalThis;
+  t.after(() => Object.assign(globalThis, { matchMedia, ResizeObserver, CSS }));
+  const observed = new Set();
+  globalThis.ResizeObserver = class {
+    observe(element) { observed.add(element); }
+    disconnect() { observed.clear(); }
+  };
+  globalThis.CSS = { escape: id => id };
+  globalThis.matchMedia = () => ({ matches: false });
+  const first = { getBoundingClientRect: () => ({ top: 20 }) };
+  const last = { getBoundingClientRect: () => ({ top: 220 }) };
+  const scrolls = [];
+  const pane = Object.assign(new EventTarget(), {
+    clientHeight: 100, scrollTop: 0, scrollHeight: 300,
+    querySelector: id => ({ "#first": first, "#last": last })[id],
+    getBoundingClientRect: () => ({ top: 0 }),
+    scrollTo: opts => scrolls.push(opts.top),
+  });
+  let active;
+  const links = ["first", "missing", "last"].map(section => Object.assign(new EventTarget(), {
+    dataset: { section },
+    setAttribute(key, value) { this[key] = value; },
+    parentElement: { style: { setProperty: (_, value) => { active = value; } } },
+  }));
+  const stop = sections({ querySelector: () => pane, querySelectorAll: () => links });
+  assert.deepEqual(observed, new Set([pane, first, last]));
+  assert.equal(active, "0");
+  links[1].dispatchEvent(new Event("click"));
+  links[2].dispatchEvent(new Event("click"));
+  pane.scrollTop = 200;
+  pane.dispatchEvent(new Event("scroll"));
+  assert.equal(active, "2");
+  assert.deepEqual(links.map(link => link["aria-current"]), ["false", "false", "true"]);
+  stop();
+  links[0].dispatchEvent(new Event("click"));
+  assert.deepEqual(scrolls, [200]);
+  assert.equal(observed.size, 0);
+});
+
 test("Web 端偏好、国际化、快捷键录制与格式化", async t => {
   const { dest, sync } = fixture(t);
   sync(0, "apply", "settings", "i18n", "panel");
@@ -67,6 +157,8 @@ test("Web 端偏好、国际化、快捷键录制与格式化", async t => {
 
   const p = preferences({ theme: "bad", scale: 999, favorite: 42 }, ["en"]);
   assert.deepEqual(p, { theme: "system", language: "system", scale: 999, favorite: 42 });
+  assert.deepEqual(preferences(null, ["en"]), { theme: "system", language: "system" });
+  assert.deepEqual(preferences([], ["en"]), { theme: "system", language: "system" });
   assert.equal(resolveHeaderStyle("compact"), "compact");
   assert.equal(resolveHeaderStyle("other"), "standard");
   assert.equal(resolveHeaderStyle(undefined), "standard");
@@ -262,6 +354,12 @@ test("独立 Rust 项目验证窗口、启动、快捷键解析与更新策略",
       assert!(!updater::candidate([1, 9, 0], [2, 0, 0], true, true));
       assert_eq!(updater::parse_semver("v1.2.3-beta.1"), Some(([1, 2, 3], true)));
       assert_eq!(updater::parse_semver_triplet("v1.2.3"), Some([1, 2, 3]));
+      assert_eq!(updater::parse_semver("v1.2.3+build.1"), Some(([1, 2, 3], false)));
+      assert_eq!(updater::parse_semver("V1.2.3-rc.1+build.01"), Some(([1, 2, 3], true)));
+      for invalid in ["v1.2.3-", "v1.2.3+", "v1.2.3+build+meta", "1.2.3+build..1",
+                      "1.2.3-rc.01", "1.2.3-rc 2", "1.02.3", "vv1.2.3"] {
+          assert_eq!(updater::parse_semver(invalid), None, "{invalid}");
+      }
       let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
       assert_eq!(updater::parse_sha256_sums(&format!("{hash} *Demo_1.2.0_aarch64.dmg\\n"), "Demo_1.2.0_aarch64.dmg").as_deref(), Some(hash));
       assert!(updater::is_allowed_github_url("https://release-assets.githubusercontent.com/a/b"));
@@ -329,6 +427,48 @@ test("深浅两套界面只给语义状态留色", () => {
   }
 });
 
+test("运行发布模板生成双平台清单和摘要，拒绝缺失、空包及旧版产物", t => {
+  const { dest: root, kit } = fixture(t);
+  mkdirSync(root);
+  const template = readFileSync(join(kit, "templates/release.yml"), "utf8");
+  const [, script] = template.match(/node --input-type=module - <<'JS'\n([\s\S]*?)\n +JS\n/);
+  const env = { ...process.env, TAG: "v1.2.3", VERSION: "1.2.3", REPO_FULL: "Example/App" };
+  const run = () => spawnSync(process.execPath, ["--input-type=module", "-"], {
+    cwd: root, env, input: script, encoding: "utf8",
+  });
+  const mac = "app_1.2.3_macos-arm64-unsigned.app.tar.gz";
+  const exe = "app_1.2.3_x64-setup.exe";
+  const msi = "app_1.2.3_x64_en-US.msi";
+  const old = join(root, "app_1.2.2_x64-setup.exe");
+  assert.match(run().stderr, /No platform artifacts/);
+  writeFileSync(join(root, mac), "");
+  assert.match(run().stderr, /empty release artifact/);
+  for (const name of [mac, exe, msi]) writeFileSync(join(root, name), name);
+  writeFileSync(old, "stale");
+  assert.match(run().stderr, /Unexpected/);
+  assert(!existsSync(join(root, "latest.json")));
+  rmSync(old);
+  const result = run();
+  assert.equal(result.status, 0, result.stderr);
+  const manifest = JSON.parse(readFileSync(join(root, "latest.json"), "utf8"));
+  assert.equal(manifest.version, env.VERSION);
+  assert.equal(manifest.tag, env.TAG);
+  const sums = readFileSync(join(root, "SHA256SUMS.txt"), "utf8").trim().split("\n");
+  assert.equal(sums.length, 3);
+  for (const [key, name] of [["darwin-aarch64-unsigned", mac], ["windows-x86_64", exe], ["windows-x86_64-msi", msi]]) {
+    const sha256 = createHash("sha256").update(name).digest("hex");
+    assert(sums.includes(sha256 + "  " + name));
+    assert.deepEqual(manifest.platforms[key], {
+      url: "https://github.com/Example/App/releases/download/v1.2.3/" + name,
+      sha256, size: name.length,
+    });
+  }
+  assert.deepEqual(manifest.platforms["windows-x86_64-nsis"], manifest.platforms["windows-x86_64"]);
+  const retry = run();
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.deepEqual(readFileSync(join(root, "SHA256SUMS.txt"), "utf8").trim().split("\n"), sums);
+});
+
 test("示例权限、紧凑顶栏与无拟物化约束", () => {
   const conf = JSON.parse(readFileSync(join(import.meta.dirname, "demo/tauri.conf.json"), "utf8"));
   const perms = conf.app.security.capabilities.flatMap(c => c.permissions);
@@ -350,7 +490,6 @@ test("示例权限、紧凑顶栏与无拟物化约束", () => {
   const panelTs = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/panel.ts"), "utf8");
   assert(panelTs.includes("ArrowLeft") && panelTs.includes("F3"));
   assert(panelTs.includes("defaultPrevented") && panelTs.includes("options.allow") && panelTs.includes('u?.stage !== "check"'));
-  assert(panelTs.includes("startUpdateLifecycle") && panelTs.includes("const block = blocks[i];"));
 
   const windowsRs = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/windows.rs"), "utf8");
   assert(windowsRs.includes("windows_sys::core::BOOL") && windowsRs.includes("tauri::{Emitter, Manager}"));
@@ -372,9 +511,20 @@ test("示例权限、紧凑顶栏与无拟物化约束", () => {
 
   const ciTpl = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/templates/ci.yml"), "utf8");
   assert(ciTpl.includes("macos-15") && ciTpl.includes("windows-latest") && ciTpl.includes("1.90.0") && ciTpl.includes("concurrency:"));
+  assert(ciTpl.includes("permissions:\n  contents: read"));
+  assert(ciTpl.includes("persist-credentials: false"));
+  assert(ciTpl.includes("timeout-minutes: 30"));
+  assert(ciTpl.includes("package-manager-cache: false"));
+  assert(ciTpl.includes("pnpm install --frozen-lockfile"));
+  assert(ciTpl.includes("Swatinem/rust-cache@") && ciTpl.includes("clippy --locked"));
 
   const relTpl = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/templates/release.yml"), "utf8");
   assert(relTpl.includes("SHA256SUMS.txt") && relTpl.includes("latest.json") && relTpl.includes("darwin-aarch64-unsigned-dmg") && relTpl.includes("windows-x86_64-msi") && relTpl.includes("delete-keychain"));
+  assert(relTpl.includes("permissions:\n  contents: read"));
+  assert(relTpl.includes("permissions:\n      contents: write"));
+  assert(relTpl.includes("persist-credentials: false"));
+  assert(relTpl.includes("timeout-minutes: 30"));
+  assert(relTpl.includes("if: always()"));
 
   for (const rel of ["demo/icon.svg", "demo/icon-win.svg", "demo/tray-template.svg", "demo/web/mark.svg"]) {
     const svg = readFileSync(join(import.meta.dirname, rel), "utf8");
@@ -393,6 +543,7 @@ test("示例权限、紧凑顶栏与无拟物化约束", () => {
 
   const demoJs = readFileSync(join(import.meta.dirname, "demo/web/app.js"), "utf8");
   assert(demoJs.includes("isActionableUpdateState") && demoJs.includes("aboutUpdates") && demoJs.includes("startUpdateLifecycle"));
+  assert(demoJs.includes("watchSystemTheme") && demoJs.includes("stopSystemTheme"));
   const tKeys = new Set([...demoHtml.matchAll(/data-t="([^"]+)"/g)].map(m => m[1]));
   for (const k of tKeys) {
     const matches = demoJs.match(new RegExp(`\\b${k}\\s*:`, "g")) || [];

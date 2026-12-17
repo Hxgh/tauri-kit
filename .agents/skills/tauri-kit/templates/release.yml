@@ -26,6 +26,12 @@ permissions:
 
 jobs:
   windows-release:
+    outputs:
+      tag: ${{ steps.info.outputs.tag }}
+      version: ${{ steps.info.outputs.version }}
+      bundle_version: ${{ steps.info.outputs.bundle_version }}
+      prerelease: ${{ steps.info.outputs.prerelease }}
+      repo: ${{ steps.info.outputs.repo }}
     name: Windows 10/11 (x64)
     runs-on: windows-latest
     timeout-minutes: 30
@@ -65,14 +71,24 @@ jobs:
             tag="v${pkg_ver}-build.${RUN_NUMBER}"
           fi
           version="${tag#v}"
-          bundle_version=""
-          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            bundle_version="$version"
+          number='(0|[1-9][0-9]*)'
+          pre='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          build='[0-9A-Za-z-]+'
+          if [[ ! "$version" =~ ^$number\.$number\.$number(-$pre(\.$pre)*)?(\+$build(\.$build)*)?$ ]]; then
+            echo "Invalid release version" >&2
+            exit 1
+          fi
+          bundle_version="${version%%[-+]*}"
+          prerelease=false
+          if [[ "${version%%+*}" == *-* ]]; then
+            prerelease=true
+            bundle_version=""
           fi
           {
             echo "tag=$tag"
             echo "version=$version"
             echo "bundle_version=$bundle_version"
+            echo "prerelease=$prerelease"
             echo "repo=$repo_lower"
           } >> "$GITHUB_OUTPUT"
 
@@ -146,42 +162,6 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
-      - name: Compute release metadata
-        id: info
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-          EVENT_NAME: ${{ github.event_name }}
-          REPO_NAME: ${{ github.event.repository.name }}
-          RUN_NUMBER: ${{ github.run_number }}
-        run: |
-          set -euo pipefail
-          repo_lower="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            tag="$REF_NAME"
-          elif [[ -n "$INPUT_TAG" ]]; then
-            tag="$INPUT_TAG"
-          else
-            pkg_ver="$(awk -F'"' '/^version =/{print $2; exit}' src-tauri/Cargo.toml)"
-            tag="v${pkg_ver}-build.${RUN_NUMBER}"
-          fi
-          version="${tag#v}"
-          bundle_version=""
-          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            bundle_version="$version"
-          fi
-          prerelease="false"
-          if [[ "$tag" == *-* ]]; then
-            prerelease="true"
-          fi
-          {
-            echo "tag=$tag"
-            echo "version=$version"
-            echo "bundle_version=$bundle_version"
-            echo "prerelease=$prerelease"
-            echo "repo=$repo_lower"
-          } >> "$GITHUB_OUTPUT"
-
       - name: Install pnpm
         run: npm install --global pnpm@11.24.0
 
@@ -197,15 +177,15 @@ jobs:
           workspaces: src-tauri -> target
 
       - name: Sync app version
-        if: steps.info.outputs.bundle_version != ''
+        if: needs.windows-release.outputs.bundle_version != ''
         env:
-          BUNDLE_VERSION: ${{ steps.info.outputs.bundle_version }}
+          BUNDLE_VERSION: ${{ needs.windows-release.outputs.bundle_version }}
         run: node -e "const fs=require('fs'),p='src-tauri/tauri.conf.json',c=JSON.parse(fs.readFileSync(p,'utf8'));c.version=process.env.BUNDLE_VERSION;fs.writeFileSync(p,JSON.stringify(c,null,2)+'\\n');"
 
       - name: Build macOS app & DMG
         env:
-          REPO: ${{ steps.info.outputs.repo }}
-          VERSION: ${{ steps.info.outputs.version }}
+          REPO: ${{ needs.windows-release.outputs.repo }}
+          VERSION: ${{ needs.windows-release.outputs.version }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_SIGN_ID: ${{ secrets.APPLE_SIGN_ID }}
           APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
@@ -244,8 +224,8 @@ jobs:
 
       - name: Generate checksums, latest.json & release body
         env:
-          TAG: ${{ steps.info.outputs.tag }}
-          VERSION: ${{ steps.info.outputs.version }}
+          TAG: ${{ needs.windows-release.outputs.tag }}
+          VERSION: ${{ needs.windows-release.outputs.version }}
           REPO_FULL: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -261,29 +241,17 @@ jobs:
           export KIT_CHANGELOG="$changelog"
 
           cd dist-release
-          shasum -a 256 * > SHA256SUMS.txt
-          node - <<'JS'
-          const fs = require('fs');
-          const tag = process.env.TAG;
-          const version = process.env.VERSION;
-          const repo = process.env.REPO_FULL;
+          node --input-type=module - <<'JS'
+          import fs from 'node:fs';
+          import { createHash } from 'node:crypto';
+          const { TAG: tag, VERSION: version, REPO_FULL: repo } = process.env;
           const notes = (process.env.KIT_CHANGELOG || '').trim();
-          const sums = {};
-          for (const line of fs.readFileSync('SHA256SUMS.txt', 'utf8').split(/\r?\n/)) {
-            const m = line.trim().match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
-            if (m) sums[m[2]] = m[1].toLowerCase();
+          if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || (tag !== 'v' + version && tag !== version)) {
+            throw new Error('Invalid release repository or version');
           }
-          const files = Object.keys(sums);
-          const pick = (suffix) => {
-            const name = files.find((f) => f.endsWith(suffix));
-            if (!name) return null;
-            return {
-              url: `https://github.com/${repo}/releases/download/${tag}/${name}`,
-              sha256: sums[name],
-              size: fs.statSync(name).size,
-            };
-          };
+          const prefix = repo.split('/')[1].toLowerCase() + '_' + version;
           const platforms = {};
+          const sums = [];
           const map = {
             'darwin-aarch64': '_macos-arm64.app.tar.gz',
             'darwin-aarch64-unsigned': '_macos-arm64-unsigned.app.tar.gz',
@@ -293,10 +261,21 @@ jobs:
             'windows-x86_64-nsis': '_x64-setup.exe',
             'windows-x86_64-msi': '_x64_en-US.msi',
           };
-          for (const [k, suffix] of Object.entries(map)) {
-            const item = pick(suffix);
-            if (item) platforms[k] = item;
+          for (const name of fs.readdirSync('.').sort()) {
+            const file = fs.lstatSync(name);
+            if (file.isFile() && (name === 'SHA256SUMS.txt' || name === 'latest.json')) continue;
+            const keys = Object.keys(map).filter(k => name.endsWith(map[k]));
+            if (!file.isFile() || !file.size || (keys.length && name !== prefix + map[keys[0]])) {
+              throw new Error('Unexpected or empty release artifact: ' + name);
+            }
+            const hash = createHash('sha256');
+            for await (const chunk of fs.createReadStream(name)) hash.update(chunk);
+            const sha256 = hash.digest('hex');
+            sums.push(sha256 + '  ' + name);
+            const url = `https://github.com/${repo}/releases/download/${tag}/${name}`;
+            for (const key of keys) platforms[key] = { url, sha256, size: file.size };
           }
+          if (!Object.keys(platforms).length) throw new Error('No platform artifacts to publish');
           const manifest = {
             version,
             tag,
@@ -305,13 +284,14 @@ jobs:
             url: `https://github.com/${repo}/releases/tag/${tag}`,
             platforms,
           };
+          fs.writeFileSync('SHA256SUMS.txt', sums.join('\n') + '\n');
           fs.writeFileSync('latest.json', JSON.stringify(manifest, null, 2) + '\n');
           JS
 
           printf '%s\n' \
             "### Downloads" \
             "" \
-            "- **macOS 15+ (Apple Silicon)**: \`*-macos-arm64*.dmg\` / \`*-macos-arm64*.app.tar.gz\`" \
+            "- **macOS 15+ (Apple Silicon)**: \`*_macos-arm64*.dmg\` / \`*_macos-arm64*.app.tar.gz\`" \
             "- **Windows 10/11 (x64)**: \`*_x64-setup.exe\` / \`*_x64_en-US.msi\`" \
             "" \
             "Verify checksums against \`SHA256SUMS.txt\`." \
@@ -330,8 +310,8 @@ jobs:
         if: github.event_name == 'push' || inputs.publish_release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: ${{ steps.info.outputs.tag }}
-          name: ${{ steps.info.outputs.tag }}
-          prerelease: ${{ steps.info.outputs.prerelease }}
+          tag_name: ${{ needs.windows-release.outputs.tag }}
+          name: ${{ needs.windows-release.outputs.tag }}
+          prerelease: ${{ needs.windows-release.outputs.prerelease }}
           body_path: release-notes.md
           files: dist-release/*

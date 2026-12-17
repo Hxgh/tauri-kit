@@ -1,8 +1,25 @@
 # Tauri Kit
 
-跨应用复用的 Tauri 2 桌面应用基础骨架，包含窗口几何恢复、单实例与托盘生命周期、全局快捷键冲突探测与录入、macOS/Windows 窗框与自启适配、三层 GitHub 自动更新与统一设置面板前端模块。
+可按模块接入的 Tauri 2 桌面基座，涵盖窗口与托盘、快捷键、自启动、自动更新、设置、多语言和深浅外观。详见[接入与验收指南](.agents/skills/tauri-kit/SKILL.md)。
 
-- 基座源码、同步脚本与集成规范：见 [.agents/skills/tauri-kit/SKILL.md](.agents/skills/tauri-kit/SKILL.md)
-- 本地自动化测试：`node --test`
-- 构建与预览桌面端：`bash demo/build.sh`
-- 隔离模拟更新演练：`TAURI_KIT_MOCK_UPDATE=1 "demo/Tauri Kit.app/Contents/MacOS/kit-preview"`（或 `--mock-update`）
+## 同步
+
+```sh
+# 首次接入，按需选择模块
+node .agents/skills/tauri-kit/scripts/sync.mjs check /绝对路径/目标目录 theme layout settings i18n panel
+
+# 已接入项目，检查该目录记录的模块
+node .agents/skills/tauri-kit/scripts/sync.mjs check /绝对路径/目标目录 --tracked
+```
+
+确认变更后，将对应命令中的 `check` 改为 `apply` 写入。
+
+## 本地验证
+
+```sh
+node --test
+
+# macOS 构建和模拟更新
+bash demo/build.sh
+"demo/Tauri Kit.app/Contents/MacOS/kit-preview" --mock-update
+```

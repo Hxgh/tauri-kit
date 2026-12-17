@@ -25,7 +25,7 @@ function replace(path, data) {
 
 function sync() {
   if (!["check", "apply"].includes(mode) || !target || !isAbsolute(target) || !names.length)
-    throw Error("sync.mjs check|apply <绝对目录> <模块名...>");
+    throw Error("sync.mjs check|apply <绝对目录> <模块名...|--tracked>");
   const dir = resolve(target);
   if (realpathSync(dirname(dir)) !== dirname(dir))
     throw Error("请使用目标父目录的真实路径");
@@ -37,9 +37,12 @@ function sync() {
   if (!saved || saved.constructor !== Object || Object.entries(saved).some(([key, value]) =>
       !files.includes(key) || typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value)))
     throw Error("同步记录无效");
+  const tracked = names.length === 1 && names[0] === "--tracked";
+  const selected = tracked ? Object.keys(saved).map(file => file.split(".")[0]) : names;
+  if (!selected.length) throw Error("没有已同步模块，请先指定模块名");
   const changes = [];
   let conflict = false;
-  for (const name of new Set([...names, "LICENSE"])) {
+  for (const name of new Set([...selected, "LICENSE"])) {
     const file = files.find(f => f.split(".")[0] === name);
     if (!file) throw Error("未知模块 " + name);
     const source = readFileSync(new URL("../assets/" + file, import.meta.url));

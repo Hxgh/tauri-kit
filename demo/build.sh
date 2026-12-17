@@ -26,7 +26,7 @@ for (const name of readdirSync(src)) {
 ' "$root/web/kit" "$root/dist/kit"
 
 # Render monochrome tray template (18pt @2x = 36x36)
-magick -background none "$root/tray-template.svg" -resize 36x36 PNG32:"$root/icons/tray-template.png"
+magick -background none "$root/tray-template.svg" -resize 36x36 -define png:exclude-chunks=date,time PNG32:"$root/icons/tray-template.png"
 
 # Render unplated multi-size Windows icon.ico
 win_pngs=()
@@ -40,7 +40,7 @@ magick "${win_pngs[@]}" "$root/icons/icon.ico"
 rm -f "${win_pngs[@]}"
 
 # Render macOS rounded-plate squircle icon.icns and fallback icon.png
-magick -background none "$root/icon.svg" -resize 512x512 PNG32:"$root/icons/icon.png"
+magick -background none "$root/icon.svg" -resize 512x512 -define png:exclude-chunks=date,time PNG32:"$root/icons/icon.png"
 magick -background none "$root/icon.svg" -resize 1024x1024 PNG32:"$root/icon.png"
 iconset="$root/target/kit.iconset"
 rm -rf "$iconset"
@@ -53,7 +53,7 @@ done
 iconutil -c icns "$iconset" -o "$root/icon.icns"
 rm -rf "$iconset"
 
-cargo build --release --manifest-path "$root/Cargo.toml"
+cargo build --locked --release --manifest-path "$root/Cargo.toml"
 
 app="$root/Tauri Kit.app"
 rm -rf "$app"

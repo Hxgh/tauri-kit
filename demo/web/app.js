@@ -1,4 +1,4 @@
-import { preferences, applyTheme, applyHeaderStyle, resolveHeaderStyle } from "./kit/settings.js";
+import { preferences, applyTheme, applyHeaderStyle, resolveHeaderStyle, watchSystemTheme } from "./kit/settings.js";
 import { translator, resolveLocale, interpolate } from "./kit/i18n.js";
 import {
   sections,
@@ -197,7 +197,13 @@ const messages = {
 
 const el = id => document.getElementById(id);
 const PREFS_KEY = "tauri-kit-preview-prefs";
-let prefs = preferences(JSON.parse(localStorage.getItem(PREFS_KEY) || "{}"), ["zh-CN", "en"]);
+let saved;
+try {
+  saved = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}");
+} catch {
+  saved = {};
+}
+const prefs = preferences(saved, Object.keys(messages));
 prefs.header = resolveHeaderStyle(prefs.header);
 let backend = null;
 let recording = false;
@@ -279,7 +285,6 @@ function renderBackend() {
   }
   applyHeaderStyle(prefs.header);
   el("headerSelect").value = prefs.header;
-  el("versionPill").textContent = `v${backend.current_version}`;
   el("platformBadge").textContent = backend.platform === "windows" ? "Windows" : backend.platform === "macos" ? "macOS" : "Linux";
 
   const ws = backend.window_size;
@@ -352,7 +357,10 @@ function renderUpdateState() {
   ringSvg.hidden = true;
   dot.hidden = true;
 
-  let badgeText = `v${backend?.current_version ?? "0.1.0"}`;
+  if (u.status === "up_to_date") backend.current_version = u.current;
+  const currentVersion = backend ? `v${backend.current_version}` : "";
+  el("versionPill").textContent = currentVersion;
+  let badgeText = currentVersion;
   let headline = t("upToDate");
   let lastText = t("lastCheckedNever");
 
@@ -414,8 +422,8 @@ function renderUpdateState() {
   btn.setAttribute("title", tip);
   el("updateBadge").textContent = badgeText;
   el("updateHeadline").textContent = headline;
-  el("last").textContent = lastText;
-  el("panelUpdateSub").textContent = `v${backend?.current_version ?? "0.1.0"} · ${lastText}`;
+  el("last").textContent = lastText === headline ? "" : lastText;
+  el("panelUpdateSub").textContent = currentVersion ? `${currentVersion} · ${lastText}` : lastText;
   el("check").disabled = u.status === "checking" || u.status === "installing";
   el("panelCheckUpdate").disabled = u.status === "checking" || u.status === "installing";
 
@@ -465,7 +473,7 @@ function renderUpdateModal() {
 
   if (u.status === "checking" || u.status === "idle") {
     titleEl.textContent = t("update");
-    metaEl.textContent = `v${backend?.current_version ?? "0.1.0"}`;
+    metaEl.textContent = backend ? `v${backend.current_version}` : "";
     const box = document.createElement("div");
     box.className = "kit-progress-box";
     const row = document.createElement("div");
@@ -747,7 +755,7 @@ el("headerSelect").onchange = e => {
     .catch(err => showToast(String(err)));
 };
 
-sections(el("panel"));
+const stopSections = sections(el("panel"));
 
 // Wire dialogs & navigation
 el("open").onclick = () => openSettingsAt();
@@ -882,6 +890,9 @@ void listen("window-size-changed", ({ payload }) => {
 });
 
 applyTheme(prefs.theme);
+const stopSystemTheme = watchSystemTheme(() => {
+  if (prefs.theme === "system") applyTheme("system");
+});
 applyHeaderStyle(prefs.header);
 syncTitleAndLang(true);
 
@@ -912,5 +923,7 @@ const stopUpdateLifecycle = startUpdateLifecycle({
 
 window.addEventListener("pagehide", () => {
   stopRecording(true);
+  stopSections();
   stopUpdateLifecycle();
+  stopSystemTheme();
 }, { once: true });

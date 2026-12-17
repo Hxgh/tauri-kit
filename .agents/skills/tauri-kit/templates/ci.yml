@@ -39,7 +39,8 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      # Optional: add privacy / clean git archive / compliance gates here
+      # Keep the app's existing privacy and compliance checks on supported
+      # runners. Adapt this example to check both the checkout and git archive.
       # - name: Check source privacy
       #   run: |
       #     node scripts/check-public.mjs
