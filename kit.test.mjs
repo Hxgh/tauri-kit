@@ -416,14 +416,17 @@ test("独立 Rust 项目验证窗口、启动、快捷键解析与更新策略",
   }
 });
 
-test("深浅两套界面只给语义状态留色", () => {
+test("基座深浅外观的基础色默认中性", () => {
   const theme = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/theme.css"), "utf8");
   assert.match(theme, /accent-color: var\(--kit-text\)/);
   assert.match(theme, /::selection\s*\{[^}]*var\(--kit-text\)/);
-  const neutral = theme.replace(/--kit-(?:good|warn|bad|win-close):[^;]+;/g, "");
-  for (const [hex, value] of neutral.toLowerCase().matchAll(/#([\da-f]{3,8})\b/g)) {
-    const [r, g, b] = value.length <= 4 ? value : value.match(/../g);
-    assert(r === g && g === b, `${hex} 不是中性色`);
+  for (const token of ["paper", "ink", "bg", "text", "card", "subtle", "soft", "track", "elevated", "border", "edge", "muted", "faint"]) {
+    const declaration = theme.match(new RegExp(`--kit-${token}:[^;]+;`))?.[0];
+    assert(declaration, `缺少 --kit-${token}`);
+    for (const [hex, value] of declaration.toLowerCase().matchAll(/#([\da-f]{3,8})\b/g)) {
+      const [r, g, b] = value.length <= 4 ? value : value.match(/../g);
+      assert(r === g && g === b, `--kit-${token} 的 ${hex} 不是中性色`);
+    }
   }
 });
 
