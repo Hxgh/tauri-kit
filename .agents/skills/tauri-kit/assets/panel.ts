@@ -48,6 +48,7 @@ export function sections(panel: HTMLElement) {
     } else if (pane.clientHeight && pane.scrollTop > 0) {
       for (const entry of entries) if (entry.block.getBoundingClientRect().top <= top) active = entry;
     }
+    if (!active) return;
     active.link.parentElement?.style.setProperty("--active", String(active.index));
     links.forEach(link => link.setAttribute("aria-current", String(link === active.link)));
     if (matchMedia("(max-width: 767px)").matches) {
