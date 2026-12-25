@@ -315,7 +315,6 @@ mod snap_impl {
     use std::sync::{Arc, Mutex, OnceLock};
     use tauri::{Emitter, Manager};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-    use windows_sys::core::BOOL;
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         IsWindowEnabled, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -327,6 +326,7 @@ mod snap_impl {
         WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
         WM_NCMOUSEMOVE, WM_NCRBUTTONDOWN,
     };
+    use windows_sys::core::BOOL;
 
     const TOP_SUBCLASS_ID: usize = 0x544B_534E;
     const CHILD_SUBCLASS_ID: usize = 0x544B_4348;
@@ -444,7 +444,11 @@ mod snap_impl {
     }
 
     fn hit_test_snap(top_hwnd: HWND, lparam: LPARAM) -> bool {
-        if unsafe { IsWindowEnabled(top_hwnd) == 0 || IsWindowVisible(top_hwnd) == 0 || IsIconic(top_hwnd) != 0 } {
+        if unsafe {
+            IsWindowEnabled(top_hwnd) == 0
+                || IsWindowVisible(top_hwnd) == 0
+                || IsIconic(top_hwnd) != 0
+        } {
             return false;
         }
         let cx = (lparam & 0xFFFF) as i16 as i32;
