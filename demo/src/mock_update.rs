@@ -1,8 +1,8 @@
 use crate::kit::update::{EndpointConfig, UpdateState};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -11,8 +11,28 @@ const MOCK_VERSION: &str = "9.9.9";
 const MOCK_PAYLOAD_LEN: usize = 512 * 1024;
 const MOCK_CHUNK_SIZE: usize = 16 * 1024;
 const MOCK_CHUNK_DELAY_MS: u64 = 45;
-const MOCK_NOTES: &str =
-    "## Highlights\n- Simulated update served from loopback mock server\n- Exercises Range pause/resume and SHA-256 verification";
+const MOCK_NOTES: &str = "## Highlights\n- Simulated update served from loopback mock server\n- Exercises Range pause/resume, SHA-256 and Minisign verification";
+// Public-only fixture generated with `@tauri-apps/cli@2.13.1 signer generate` for the
+// deterministic 512 KiB mock payload below; no private key is stored in the repository.
+const MOCK_MINISIGN_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIyNDE1MkFBREU3NTJDOUQKUldTZExIWGVxbEpCc2x0VEVKQ1JLOGRFUzducm11T3prRHp2c2NLSWdSVzNUZjZ0Q0ttZm9XTXgK";
+
+fn mock_signature_for(asset_name: &str) -> &'static str {
+    match asset_name {
+        "TauriKit_9.9.9_aarch64.app.tar.gz" => {
+            "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZExIWGVxbEpCc25YOElzeVJUTTdJbkNhOEVybjNhUU14bnRkbFAxb3hSRlk4N0ZXZXNBL2ZMM1BBdnRHczJ2bHlyZ1NKT08wVzJad0luRjJYUmdCN01sWEtEdVBwdmdNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTk2NTAyCWZpbGU6VGF1cmlLaXRfOS45LjlfYWFyY2g2NC5hcHAudGFyLmd6CXZlcnNpb246OS45LjkKanUyVFdPZ2NSYzc4WjNPQ0dnVjcxUDZuSUp3ZnVuWXpMYnJoQUtBdnN3VVdENzRsSWlUTUZibWFmMjNXaWtUOGgrRDZ4RjdtZXdOREFPU2hlWmEvQmc9PQo="
+        }
+        "TauriKit_9.9.9_x86_64.app.tar.gz" => {
+            "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZExIWGVxbEpCc2lwZ3NQczNENkw2T05tNHhmL3VUNE43cldqY1FiWVlPamtqSVlpT2pNRGJVbGVsKzBlNyszaG0yN1BjL2pUTVE5dy9rVGl3OG0zVXA1R3o5OWEzaFF3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTk2NTAzCWZpbGU6VGF1cmlLaXRfOS45LjlfeDg2XzY0LmFwcC50YXIuZ3oJdmVyc2lvbjo5LjkuOQpJYXpra1pNSXkzOFJTS1JiUkROQ0pkdHA4MnYrWmN2RU53ZVpST2ZBTm1palVXS2xJZ1F3VUNXZUd1VWdRMVlUSkJBZFkxNloyekN3cThPdkYvcG9Ddz09Cg=="
+        }
+        "TauriKit_9.9.9_x64-setup.exe" => {
+            "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZExIWGVxbEpCc245cU81TlM0cmJGcGZjRHRVR1R1STU5NGVZMU96Q3h0N3ZaUXBVRnI3dlNiKzZxYzhzbDBzbmF5Vk1xVmc5M0RVVGFWU1ovUlMxdmQ2TmlkNmhqZHdjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTk2NTAzCWZpbGU6VGF1cmlLaXRfOS45LjlfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjkuOS45CnBCM1ByUDgwb0I4aUJIeXJ3dFY3ZU9LRUtXa0RGZlgrSS82WFI2WTl3OTlVaVVkbWh2bUkxSlEySDB6UjkzbDJDNHdkN2czT0JqUmMzSGErdnBPcEN3PT0K"
+        }
+        "TauriKit_9.9.9_arm64-setup.exe" => {
+            "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZExIWGVxbEpCc25pUGxJU0h4dWRQdFlhdFN3ZUxIL01FMUZvWGdMSzROT3NGMG4vS3Z5T1lDcVI0SkhMeU01aXZ6bnNCVlZUVTRWcG03UjU4bnJOWS8renc4UWNMVkFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTk2NTA0CWZpbGU6VGF1cmlLaXRfOS45LjlfYXJtNjQtc2V0dXAuZXhlCXZlcnNpb246OS45LjkKc20rTmpXYWZwL1dFbUczMTZEV2tRSTlRaGxxWG9IakhoQTUzajRBTU5iSFJWenBYMlhsTkZUeUNoYXJVL1E2Q05kZ2V4cUFsLzFncG5MVVloUlAwRGc9PQo="
+        }
+        other => panic!("unexpected mock asset name: {other}"),
+    }
+}
 
 #[derive(Clone)]
 pub struct MockUpdate {
@@ -20,7 +40,6 @@ pub struct MockUpdate {
     pub config_dir: PathBuf,
     pub updates_dir: PathBuf,
     pub endpoints: EndpointConfig,
-    payload_sha256: String,
     installed: Arc<AtomicBool>,
 }
 
@@ -34,7 +53,7 @@ impl MockUpdate {
         let payload = build_payload();
         let payload_sha256 = sha256_hex(&payload);
         let asset_name = mock_asset_name().to_owned();
-        let sha_for_server = payload_sha256.clone();
+        let sha_for_server = payload_sha256;
 
         let (listener, port) = tauri::async_runtime::block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -73,7 +92,6 @@ impl MockUpdate {
                 html_url: Some(format!("{base_url}/releases/latest")),
                 allow_custom_origin: true,
             },
-            payload_sha256,
             installed: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -93,15 +111,13 @@ impl MockUpdate {
         }
     }
 
-    pub fn verify_cached_and_mark_installed(&self, asset_name: &str) -> Result<UpdateState, String> {
-        let path = self.updates_dir.join(asset_name);
-        let bytes = std::fs::read(&path)
-            .map_err(|e| format!("Mock cached artifact missing: {e}"))?;
-        if sha256_hex(&bytes) != self.payload_sha256 {
-            return Err("Mock cached artifact failed SHA-256 verification".to_owned());
-        }
+    pub fn pubkey(&self) -> &'static str {
+        MOCK_MINISIGN_PUBKEY
+    }
+
+    pub fn mark_installed(&self) -> UpdateState {
         self.installed.store(true, Ordering::Release);
-        Ok(self.up_to_date_state())
+        self.up_to_date_state()
     }
 
     pub fn cleanup(&self) {
@@ -197,12 +213,14 @@ async fn handle_conn(
             .and_then(|_| l.split_once(':').map(|(_, v)| v.trim()))
     });
 
+    let sig = mock_signature_for(asset_name);
     if path == "/latest.json" {
         let url = format!("{base}/dl/{asset_name}");
         let entry = serde_json::json!({
             "url": url,
             "sha256": sha,
             "size": payload.len(),
+            "signature": sig,
         });
         let body = serde_json::json!({
             "version": MOCK_VERSION,
@@ -227,12 +245,18 @@ async fn handle_conn(
             "draft": false,
             "published_at": "2026-12-17T00:00:00Z",
             "body": MOCK_NOTES,
-            "assets": [{
-                "name": asset_name,
-                "browser_download_url": format!("{base}/dl/{asset_name}"),
-                "size": payload.len(),
-                "digest": format!("sha256:{sha}"),
-            }]
+            "assets": [
+                {
+                    "name": asset_name,
+                    "browser_download_url": format!("{base}/dl/{asset_name}"),
+                    "size": payload.len(),
+                    "digest": format!("sha256:{sha}"),
+                },
+                {
+                    "name": format!("{asset_name}.sig"),
+                    "browser_download_url": format!("{base}/dl/{asset_name}.sig"),
+                }
+            ]
         })
         .to_string();
         return write_response(stream, "200 OK", "application/json", body.as_bytes()).await;
@@ -262,7 +286,7 @@ async fn handle_conn(
 
     if path == format!("/Hxgh/tauri-kit/releases/expanded_assets/v{MOCK_VERSION}") {
         let html = format!(
-            r#"<ul><li><a href="/Hxgh/tauri-kit/releases/download/v{MOCK_VERSION}/{asset_name}">asset</a></li><li><a href="/Hxgh/tauri-kit/releases/download/v{MOCK_VERSION}/SHA256SUMS.txt">sums</a></li></ul>"#
+            r#"<ul><li><a href="/Hxgh/tauri-kit/releases/download/v{MOCK_VERSION}/{asset_name}">asset</a></li><li><a href="/Hxgh/tauri-kit/releases/download/v{MOCK_VERSION}/{asset_name}.sig">sig</a></li><li><a href="/Hxgh/tauri-kit/releases/download/v{MOCK_VERSION}/SHA256SUMS.txt">sums</a></li></ul>"#
         );
         return write_response(stream, "200 OK", "text/html", html.as_bytes()).await;
     }
@@ -272,7 +296,15 @@ async fn handle_conn(
         return write_response(stream, "200 OK", "text/plain", sums.as_bytes()).await;
     }
 
-    if path == format!("/dl/{asset_name}") {
+    if path == format!("/dl/{asset_name}.sig")
+        || path == format!("/Hxgh/tauri-kit/releases/download/v{MOCK_VERSION}/{asset_name}.sig")
+    {
+        return write_response(stream, "200 OK", "text/plain", sig.as_bytes()).await;
+    }
+
+    if path == format!("/dl/{asset_name}")
+        || path == format!("/Hxgh/tauri-kit/releases/download/v{MOCK_VERSION}/{asset_name}")
+    {
         let total = payload.len();
         let (status_line, start, extra_headers) = match parse_range_start(range_header) {
             Some(off) if off >= total => {

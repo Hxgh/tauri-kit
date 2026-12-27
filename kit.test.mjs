@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, readFileSync, realpathSync, writeFileSync, existsSync, cpSync, symlinkSync } from "node:fs";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, realpathSync, writeFileSync, existsSync, cpSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -430,40 +430,120 @@ test("基座深浅外观的基础色默认中性", () => {
   }
 });
 
-test("运行发布模板生成双平台清单和摘要，拒绝缺失、空包及旧版产物", t => {
+test("运行发布模板生成双平台清单和摘要，拒绝缺失、空包、缺签、孤立签名、错钥、篡改、错绑定、缺平台及旧版产物", t => {
   const { dest: root, kit } = fixture(t);
   mkdirSync(root);
   const template = readFileSync(join(kit, "templates/release.yml"), "utf8");
   const [, script] = template.match(/node --input-type=module - <<'JS'\n([\s\S]*?)\n +JS\n/);
-  const env = { ...process.env, TAG: "v1.2.3", VERSION: "1.2.3", REPO_FULL: "Example/App" };
-  const run = () => spawnSync(process.execPath, ["--input-type=module", "-"], {
-    cwd: root, env, input: script, encoding: "utf8",
+  const makeKeypair = (idByte) => {
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const spki = publicKey.export({ format: "der", type: "spki" });
+    const rawPub = spki.subarray(spki.length - 32);
+    const keyId = Buffer.alloc(8, idByte);
+    const pubBin = Buffer.concat([Buffer.from("Ed"), keyId, rawPub]);
+    const pubB64 = Buffer.from(`untrusted comment: minisign public key\n${pubBin.toString("base64")}\n`).toString("base64");
+    const signFile = (bytes, fileName, version, { tamperComment = false } = {}) => {
+      const prehash = createHash("blake2b512").update(bytes).digest();
+      const sigBytes = sign(null, prehash, privateKey);
+      const tcBody = `timestamp:1\tfile:${fileName}\tversion:${version}`;
+      const signedTc = tamperComment ? `${tcBody}\textra:tampered` : tcBody;
+      const globalSig = sign(null, Buffer.concat([sigBytes, Buffer.from(tcBody, "utf8")]), privateKey);
+      const sigBin = Buffer.concat([Buffer.from("ED"), keyId, sigBytes]);
+      return Buffer.from(
+        `untrusted comment: signature from tauri secret key\n${sigBin.toString("base64")}\ntrusted comment: ${signedTc}\n${globalSig.toString("base64")}\n`
+      ).toString("base64");
+    };
+    return { pubB64, signFile };
+  };
+  const goodKp = makeKeypair(0xab);
+  const badKp = makeKeypair(0xcd);
+  const baseEnv = { ...process.env, TAG: "v1.2.3", VERSION: "1.2.3", REPO_FULL: "Example/App", UPDATE_PUBKEY: goodKp.pubB64 };
+  const run = (overrides = {}) => spawnSync(process.execPath, ["--input-type=module", "-"], {
+    cwd: root, env: { ...baseEnv, ...overrides }, input: script, encoding: "utf8",
   });
   const mac = "app_1.2.3_macos-arm64-unsigned.app.tar.gz";
+  const dmg = "app_1.2.3_macos-arm64-unsigned.dmg";
+  const signedMac = "app_1.2.3_macos-arm64.app.tar.gz";
   const exe = "app_1.2.3_x64-setup.exe";
   const msi = "app_1.2.3_x64_en-US.msi";
   const old = join(root, "app_1.2.2_x64-setup.exe");
+
+  assert.match(run({ UPDATE_PUBKEY: "", UPDATE_PUBKEY_PATH: "" }).stderr, /Missing Minisign public key/);
+  assert.match(run({ UPDATE_PUBKEY: "", UPDATE_PUBKEY_PATH: "missing.pub" }).stderr, /Missing Minisign public key file/);
   assert.match(run().stderr, /No platform artifacts/);
+
   writeFileSync(join(root, mac), "");
   assert.match(run().stderr, /empty release artifact/);
-  for (const name of [mac, exe, msi]) writeFileSync(join(root, name), name);
+
+  const allFiles = [mac, dmg, exe, msi];
+  for (const name of allFiles) writeFileSync(join(root, name), Buffer.from(name));
   writeFileSync(old, "stale");
   assert.match(run().stderr, /Unexpected/);
   assert(!existsSync(join(root, "latest.json")));
   rmSync(old);
+
+  assert.match(run().stderr, /Missing signature file/);
+  assert(!existsSync(join(root, "latest.json")));
+
+  const writeGoodSigs = () => {
+    for (const name of allFiles) {
+      writeFileSync(join(root, name + ".sig"), goodKp.signFile(Buffer.from(name), name, "1.2.3") + "\n");
+    }
+  };
+  writeGoodSigs();
+
+  writeFileSync(join(root, "orphan.dmg.sig"), goodKp.signFile(Buffer.from("x"), "orphan.dmg", "1.2.3"));
+  assert.match(run().stderr, /Orphan signature file/);
+  rmSync(join(root, "orphan.dmg.sig"));
+
+  writeFileSync(join(root, msi + ".sig"), badKp.signFile(Buffer.from(msi), msi, "1.2.3"));
+  assert.match(run().stderr, /Signature key mismatch/);
+
+  writeFileSync(join(root, msi + ".sig"), goodKp.signFile(Buffer.from(msi), exe, "1.2.3"));
+  assert.match(run().stderr, /Signature file mismatch/);
+
+  writeFileSync(join(root, msi + ".sig"), goodKp.signFile(Buffer.from(msi), msi, "1.2.2"));
+  assert.match(run().stderr, /Signature version mismatch/);
+
+  writeFileSync(join(root, msi + ".sig"), goodKp.signFile(Buffer.from(msi), msi, "1.2.3", { tamperComment: true }));
+  assert.match(run().stderr, /Trusted comment signature verification failed/);
+
+  writeFileSync(join(root, msi + ".sig"), goodKp.signFile(Buffer.from("other-bytes"), msi, "1.2.3"));
+  assert.match(run().stderr, /Signature verification failed/);
+
+  writeGoodSigs();
+  rmSync(join(root, dmg));
+  rmSync(join(root, dmg + ".sig"));
+  assert.match(run().stderr, /Incomplete dual-platform release set/);
+  writeFileSync(join(root, dmg), Buffer.from(dmg));
+  writeFileSync(join(root, dmg + ".sig"), goodKp.signFile(Buffer.from(dmg), dmg, "1.2.3"));
+
+  writeFileSync(join(root, signedMac), Buffer.from(signedMac));
+  writeFileSync(join(root, signedMac + ".sig"), goodKp.signFile(Buffer.from(signedMac), signedMac, "1.2.3"));
+  assert.match(run().stderr, /Mixed signed and unsigned macOS/);
+  rmSync(join(root, signedMac));
+  rmSync(join(root, signedMac + ".sig"));
+
   const result = run();
   assert.equal(result.status, 0, result.stderr);
   const manifest = JSON.parse(readFileSync(join(root, "latest.json"), "utf8"));
-  assert.equal(manifest.version, env.VERSION);
-  assert.equal(manifest.tag, env.TAG);
+  assert.equal(manifest.version, baseEnv.VERSION);
+  assert.equal(manifest.tag, baseEnv.TAG);
   const sums = readFileSync(join(root, "SHA256SUMS.txt"), "utf8").trim().split("\n");
-  assert.equal(sums.length, 3);
-  for (const [key, name] of [["darwin-aarch64-unsigned", mac], ["windows-x86_64", exe], ["windows-x86_64-msi", msi]]) {
+  assert.equal(sums.length, 4);
+  assert(sums.every(line => !line.endsWith(".sig")));
+  for (const [key, name] of [
+    ["darwin-aarch64-unsigned", mac],
+    ["darwin-aarch64-unsigned-dmg", dmg],
+    ["windows-x86_64", exe],
+    ["windows-x86_64-msi", msi],
+  ]) {
     const sha256 = createHash("sha256").update(name).digest("hex");
+    const sig = readFileSync(join(root, name + ".sig"), "utf8").trim();
     assert(sums.includes(sha256 + "  " + name));
     assert.deepEqual(manifest.platforms[key], {
       url: "https://github.com/Example/App/releases/download/v1.2.3/" + name,
-      sha256, size: name.length,
+      sha256, size: name.length, signature: sig,
     });
   }
   assert.deepEqual(manifest.platforms["windows-x86_64-nsis"], manifest.platforms["windows-x86_64"]);
@@ -471,6 +551,20 @@ test("运行发布模板生成双平台清单和摘要，拒绝缺失、空包�
   assert.equal(retry.status, 0, retry.stderr);
   assert.deepEqual(readFileSync(join(root, "SHA256SUMS.txt"), "utf8").trim().split("\n"), sums);
 });
+
+test("全部公共 Rust 源码兼容 edition 2021 与 2024 格式解析", () => {
+  const assetsDir = join(import.meta.dirname, ".agents/skills/tauri-kit/assets");
+  const rsFiles = readdirSync(assetsDir).filter(f => f.endsWith(".rs")).sort().map(f => join(assetsDir, f));
+  assert(rsFiles.length >= 9);
+  for (const args of [
+    ["--edition", "2024", "--check", "--config", "skip_children=true", ...rsFiles],
+    ["--edition", "2021", "--check", "--config", "style_edition=2024,skip_children=true", ...rsFiles],
+  ]) {
+    const res = spawnSync("rustfmt", args, { encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+  }
+});
+
 
 test("示例权限、紧凑顶栏与无拟物化约束", () => {
   const conf = JSON.parse(readFileSync(join(import.meta.dirname, "demo/tauri.conf.json"), "utf8"));
@@ -506,10 +600,11 @@ test("示例权限、紧凑顶栏与无拟物化约束", () => {
 
   const updateRs = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/update.rs"), "utf8");
   assert(updateRs.includes("UpdateState::Paused { .. }") && updateRs.includes("UpdateState::RestartRequired { .. }"));
-  assert(updateRs.includes("MAX_METADATA_BYTES") && updateRs.includes("DirCleanup") && updateRs.includes("select_ranked_asset") && updateRs.includes("state_rev"));
+  assert(updateRs.includes("MAX_METADATA_BYTES") && updateRs.includes("MAX_SIGNATURE_BYTES") && updateRs.includes("DirCleanup") && updateRs.includes("select_ranked_asset") && updateRs.includes("state_rev"));
+  assert(updateRs.includes("with_minisign_pubkey") && updateRs.includes("with_before_install") && updateRs.includes("verify_artifact") && updateRs.includes("validate_trusted_comment"));
 
   const skillMd = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/SKILL.md"), "utf8");
-  assert(skillMd.includes("updater") && skillMd.includes("SingleInstance::acquire"));
+  assert(skillMd.includes("updater") && skillMd.includes("SingleInstance::acquire") && skillMd.includes("Minisign"));
   assert(skillMd.includes("templates/ci.yml") && skillMd.includes("templates/release.yml"));
 
   const ciTpl = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/templates/ci.yml"), "utf8");
@@ -523,6 +618,11 @@ test("示例权限、紧凑顶栏与无拟物化约束", () => {
 
   const relTpl = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/templates/release.yml"), "utf8");
   assert(relTpl.includes("SHA256SUMS.txt") && relTpl.includes("latest.json") && relTpl.includes("darwin-aarch64-unsigned-dmg") && relTpl.includes("windows-x86_64-msi") && relTpl.includes("delete-keychain"));
+  assert(relTpl.includes("sign-release:") && relTpl.includes("publish-release:") && relTpl.includes("environment: release"));
+  assert(relTpl.includes("TAURI_SIGNING_PRIVATE_KEY") && relTpl.includes("tauri signer sign --app-version"));
+  assert(relTpl.includes("default: false") && relTpl.includes("cancel-in-progress: false"));
+  assert(relTpl.includes("Partial Apple signing secrets") && relTpl.includes("blake2b512"));
+  assert(relTpl.includes("gh release view") && relTpl.includes("make_latest:"));
   assert(relTpl.includes("permissions:\n  contents: read"));
   assert(relTpl.includes("permissions:\n      contents: write"));
   assert(relTpl.includes("persist-credentials: false"));

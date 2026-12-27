@@ -1,7 +1,9 @@
 use crate::kit::hotkey::{ShortcutRuntime, ShortcutStatus};
+#[cfg(target_os = "macos")]
+use crate::kit::macos;
 use crate::kit::shell::{DesktopConfig, ShellState, WindowSizeSnapshot};
 use crate::kit::update::{self, ErrorStage, ManagerState, UpdateConfig, UpdateState};
-use crate::kit::{lifecycle, macos, windows};
+use crate::kit::{lifecycle, windows};
 use crate::mock_update::MockUpdate;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -134,12 +136,7 @@ fn reconcile_login_os(desired: bool, allowed: bool) -> bool {
     }
     #[cfg(windows)]
     {
-        windows::reconcile_run_key(
-            WINDOWS_RUN_NAME,
-            desired,
-            exe.as_deref(),
-            &["--autostart"],
-        )
+        windows::reconcile_run_key(WINDOWS_RUN_NAME, desired, exe.as_deref(), &["--autostart"])
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -219,13 +216,18 @@ pub fn setup(
     if let Some(dir) = updates_dir {
         update::cleanup_updates_dir(&dir, &app.package_info().version.to_string());
     }
-    let updater = ManagerState::new(UpdateConfig {
+    let mut updater = ManagerState::new(UpdateConfig {
         repo: "Hxgh/tauri-kit",
         bundle_name: "Tauri Kit.app",
         bundle_id: Some("io.hxgh.taurikit.preview"),
         expected_team_id: None,
         user_agent: "tauri-kit-preview/0.1.0",
     });
+    if let Some(m) = &mock {
+        updater = updater
+            .with_minisign_pubkey(m.pubkey())
+            .map_err(|e| tauri::Error::Io(std::io::Error::other(e)))?;
+    }
 
     let hotkey = ShortcutRuntime::new();
     let shell_for_hotkey = Arc::clone(&shell);
@@ -275,7 +277,11 @@ pub fn setup(
 pub fn handle_run_event(app: &AppHandle, event: &RunEvent) {
     if let Some(ctx) = app.try_state::<DesktopCtx>() {
         ctx.shell.handle_run_event(app, event);
-        if let Some(mock) = ctx.mock.as_ref().filter(|_| matches!(event, RunEvent::Exit)) {
+        if let Some(mock) = ctx
+            .mock
+            .as_ref()
+            .filter(|_| matches!(event, RunEvent::Exit))
+        {
             mock.cleanup();
         }
     }
@@ -577,19 +583,25 @@ pub async fn install_update(
             version: version.clone(),
         });
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        return match mock.verify_cached_and_mark_installed(&asset_name) {
-            Ok(done) => {
+        return match update::verify_cached_artifact(&ctx.updater, &asset_name).await {
+            Ok(_) => {
+                let done = mock.mark_installed();
                 sink(&done);
                 Ok(done)
             }
             Err(msg) => {
-                let err = UpdateState::Error {
-                    stage: ErrorStage::Install,
-                    message: msg.clone(),
-                    version: Some(version),
-                    downloaded: None,
-                    total: None,
-                    asset_name: Some(asset_name),
+                let state = ctx.updater.snapshot().await;
+                let err = if matches!(state, UpdateState::Error { .. }) {
+                    state
+                } else {
+                    UpdateState::Error {
+                        stage: ErrorStage::Download,
+                        message: msg.clone(),
+                        version: Some(version),
+                        downloaded: Some(0),
+                        total: None,
+                        asset_name: Some(asset_name),
+                    }
                 };
                 sink(&err);
                 Err(msg)

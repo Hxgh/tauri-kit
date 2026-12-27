@@ -17,6 +17,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 webpki-roots = "1"
 sha2 = "0.10"
+minisign-verify = "0.3.2"
+base64 = "0.23"
 tokio = { version = "1", features = ["fs", "io-util", "sync", "time", "macros", "net", "rt"] }
 
 [features]
