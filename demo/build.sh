@@ -4,7 +4,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd)"
 kit_dir="$root/../.agents/skills/tauri-kit"
 
-node "$kit_dir/scripts/sync.mjs" apply "$root/src/kit" window lifecycle shortcuts updater macos windows shell hotkey update
+node "$kit_dir/scripts/sync.mjs" apply "$root/src/kit" window lifecycle shortcuts updater macos windows shell hotkey update update_verify
 node "$kit_dir/scripts/sync.mjs" apply "$root/web/kit" theme layout settings i18n panel
 
 rm -rf "$root/dist"

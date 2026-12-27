@@ -1,15 +1,17 @@
+use crate::kit::update_verify::{
+    MAX_SIGNATURE_BYTES, VerifyErr, VerifyMetaErr, VerifySpec, decode_minisign_pubkey,
+    verify_file_sync, verify_signature_metadata,
+};
 use crate::kit::updater::{self, AssetKind};
-use base64::Engine as _;
-use minisign_verify::{PublicKey as MinisignPublicKey, Signature as MinisignSignature};
+use minisign_verify::PublicKey as MinisignPublicKey;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(any(target_os = "macos", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, watch};
 
 pub const UPDATE_STATE_EVENT: &str = "kit-update-state";
@@ -1428,7 +1430,6 @@ fn validate_url_origin(
 
 const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
-const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
 
 async fn read_bounded_bytes(
     mut resp: reqwest::Response,
@@ -1614,6 +1615,15 @@ enum ResolveErr {
     Unavailable(String),
     MissingSignature(String),
     InvalidSignature(String),
+}
+
+impl From<VerifyMetaErr> for ResolveErr {
+    fn from(err: VerifyMetaErr) -> Self {
+        match err {
+            VerifyMetaErr::MissingSignature(msg) => Self::MissingSignature(msg),
+            VerifyMetaErr::InvalidSignature(msg) => Self::InvalidSignature(msg),
+        }
+    }
 }
 
 async fn resolve_candidate(
@@ -2824,108 +2834,6 @@ fn extract_version_from_filename(name: &str) -> Option<[u64; 3]> {
     None
 }
 
-fn decode_minisign_pubkey(raw: &str) -> Result<MinisignPublicKey, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Minisign public key cannot be empty".to_owned());
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(trimmed)
-        .map_err(|e| format!("Invalid base64 Minisign public key: {e}"))?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|e| format!("Invalid UTF-8 Minisign public key: {e}"))?;
-    MinisignPublicKey::decode(text).map_err(|e| format!("Invalid Minisign public key: {e}"))
-}
-
-fn decode_minisign_signature(raw: &str) -> Result<MinisignSignature, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Minisign signature cannot be empty".to_owned());
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(trimmed)
-        .map_err(|e| format!("Invalid base64 Minisign signature: {e}"))?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|e| format!("Invalid UTF-8 Minisign signature: {e}"))?;
-    MinisignSignature::decode(text).map_err(|e| format!("Invalid Minisign signature: {e}"))
-}
-
-fn normalize_version_label(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed)
-}
-
-fn validate_trusted_comment(
-    comment: &str,
-    expected_version: &str,
-    expected_asset_name: &str,
-) -> Result<(), String> {
-    let mut file_val: Option<&str> = None;
-    let mut version_val: Option<&str> = None;
-    for part in comment.split('\t') {
-        if let Some(v) = part.strip_prefix("file:") {
-            if file_val.replace(v).is_some() {
-                return Err("Duplicate file field in signature trusted comment".to_owned());
-            }
-        } else if part
-            .strip_prefix("version:")
-            .is_some_and(|v| version_val.replace(v).is_some())
-        {
-            return Err("Duplicate version field in signature trusted comment".to_owned());
-        }
-    }
-    let Some(signed_file) = file_val.filter(|s| !s.is_empty()) else {
-        return Err("Signature trusted comment is missing file binding".to_owned());
-    };
-    if signed_file != expected_asset_name {
-        return Err(format!(
-            "Signature file mismatch: expected {expected_asset_name}, got {signed_file}"
-        ));
-    }
-    let Some(signed_ver) = version_val.filter(|s| !s.is_empty()) else {
-        return Err("Signature trusted comment is missing version binding".to_owned());
-    };
-    let norm_signed = normalize_version_label(signed_ver);
-    let norm_expected = normalize_version_label(expected_version);
-    if norm_signed != norm_expected {
-        return Err(format!(
-            "Signature version mismatch: expected {norm_expected}, got {norm_signed}"
-        ));
-    }
-    Ok(())
-}
-
-fn verify_signature_metadata(
-    pubkey: Option<&MinisignPublicKey>,
-    sig_raw: Option<&str>,
-    expected_version: &str,
-    expected_asset_name: &str,
-) -> Result<(), ResolveErr> {
-    let Some(pk) = pubkey else {
-        return Ok(());
-    };
-    let Some(raw) = sig_raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err(ResolveErr::MissingSignature(
-            "Update metadata is missing required Minisign signature".to_owned(),
-        ));
-    };
-    let sig = decode_minisign_signature(raw).map_err(ResolveErr::InvalidSignature)?;
-    pk.verify_stream(&sig)
-        .map_err(|e| ResolveErr::InvalidSignature(format!("Update signature rejected: {e}")))?;
-    validate_trusted_comment(sig.trusted_comment(), expected_version, expected_asset_name)
-        .map_err(ResolveErr::InvalidSignature)?;
-    Ok(())
-}
-
-struct VerifySpec<'a> {
-    expected_sha256: &'a str,
-    expected_size: Option<u64>,
-    pubkey: Option<&'a MinisignPublicKey>,
-    signature: Option<&'a str>,
-    expected_version: &'a str,
-    expected_asset_name: &'a str,
-}
-
 impl<'a> VerifySpec<'a> {
     fn for_candidate(cand: &'a UpdateCandidate, pubkey: Option<&'a MinisignPublicKey>) -> Self {
         Self {
@@ -2939,93 +2847,29 @@ impl<'a> VerifySpec<'a> {
     }
 }
 
-enum VerifyErr {
-    Io(String),
-    Invalid(String),
-}
-
-impl VerifyErr {
-    fn into_message(self) -> String {
-        match self {
-            Self::Io(m) | Self::Invalid(m) => m,
-        }
-    }
-}
-
 async fn verify_artifact(path: &Path, spec: VerifySpec<'_>) -> Result<u64, VerifyErr> {
-    let decoded_sig = if spec.pubkey.is_some() {
-        let Some(raw) = spec.signature.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Err(VerifyErr::Invalid(
-                "Update is missing required Minisign signature".to_owned(),
-            ));
-        };
-        Some(decode_minisign_signature(raw).map_err(VerifyErr::Invalid)?)
-    } else {
-        None
-    };
-
-    let mut stream_verifier = match (spec.pubkey, decoded_sig.as_ref()) {
-        (Some(pk), Some(sig)) => Some(
-            pk.verify_stream(sig)
-                .map_err(|e| VerifyErr::Invalid(format!("Update signature rejected: {e}")))?,
-        ),
-        _ => None,
-    };
-
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| VerifyErr::Io(format!("Failed opening {}: {e}", path.display())))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .await
-            .map_err(|e| VerifyErr::Io(format!("Failed reading {}: {e}", path.display())))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        if let Some(ref mut verifier) = stream_verifier {
-            verifier.update(&buf[..n]);
-        }
-        total = total.saturating_add(n as u64);
-    }
-
-    if total == 0 {
-        return Err(VerifyErr::Invalid("Update artifact is empty".to_owned()));
-    }
-    if let Some(expected_sz) = spec.expected_size.filter(|&n| n != total) {
-        return Err(VerifyErr::Invalid(format!(
-            "Update artifact size mismatch: expected {expected_sz}, got {total}"
-        )));
-    }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    if hex != spec.expected_sha256 {
-        return Err(VerifyErr::Invalid(
-            "Update artifact failed SHA-256 verification".to_owned(),
-        ));
-    }
-    if let (Some(mut verifier), Some(sig)) = (stream_verifier, decoded_sig.as_ref()) {
-        verifier.finalize().map_err(|e| {
-            VerifyErr::Invalid(format!(
-                "Update artifact signature verification failed: {e}"
-            ))
-        })?;
-        validate_trusted_comment(
-            sig.trusted_comment(),
-            spec.expected_version,
-            spec.expected_asset_name,
+    let path = path.to_owned();
+    let expected_sha256 = spec.expected_sha256.to_owned();
+    let expected_size = spec.expected_size;
+    let pubkey = spec.pubkey.cloned();
+    let signature = spec.signature.map(str::to_owned);
+    let expected_version = spec.expected_version.to_owned();
+    let expected_asset_name = spec.expected_asset_name.to_owned();
+    tokio::task::spawn_blocking(move || {
+        verify_file_sync(
+            &path,
+            VerifySpec {
+                expected_sha256: &expected_sha256,
+                expected_size,
+                pubkey: pubkey.as_ref(),
+                signature: signature.as_deref(),
+                expected_version: &expected_version,
+                expected_asset_name: &expected_asset_name,
+            },
         )
-        .map_err(VerifyErr::Invalid)?;
-    }
-    Ok(total)
+    })
+    .await
+    .map_err(|e| VerifyErr::Io(format!("Update verification task failed: {e}")))?
 }
 
 fn now_unix_secs() -> u64 {
@@ -3799,6 +3643,8 @@ fn install_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

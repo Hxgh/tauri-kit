@@ -8,6 +8,7 @@ mod kit {
     pub mod shell;
     pub mod shortcuts;
     pub mod update;
+    pub mod update_verify;
     pub mod updater;
     pub mod window;
     pub mod windows;
