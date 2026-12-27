@@ -36,7 +36,10 @@ fn instance_port_file() -> std::path::PathBuf {
 
 fn main() {
     let mock_dir = mock_update::enabled_from_env().then(|| {
-        std::env::temp_dir().join(format!("io.hxgh.taurikit.preview.mock-{}", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "io.hxgh.taurikit.preview.mock-{}",
+            std::process::id()
+        ))
     });
     let port_file = mock_dir
         .as_ref()

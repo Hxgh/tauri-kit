@@ -321,7 +321,9 @@ impl ShortcutRuntime {
                 let me = Arc::clone(self);
                 let defaults_c = defaults;
                 let res = self
-                    .run_main(app, move |a| me.restore_key_on_main(a, &paused_key, &defaults_c))
+                    .run_main(app, move |a| {
+                        me.restore_key_on_main(a, &paused_key, &defaults_c)
+                    })
                     .unwrap_or(Err((
                         shortcuts::Failure::Unavailable,
                         macos::ProbeDetail::Unavailable,
@@ -358,7 +360,9 @@ impl ShortcutRuntime {
                     detail @ macos::ProbeDetail::Conflict { .. } => {
                         return (Err(format_conflict_error(&detail)), None);
                     }
-                    macos::ProbeDetail::Unavailable => return (Err("unavailable".to_owned()), None),
+                    macos::ProbeDetail::Unavailable => {
+                        return (Err("unavailable".to_owned()), None);
+                    }
                 }
                 if !old_for_main.is_empty() && !was_paused_flag {
                     let _ = a.global_shortcut().unregister(old_for_main.as_str());
@@ -711,11 +715,7 @@ fn format_conflict_error(detail: &macos::ProbeDetail) -> String {
     }
 }
 
-fn set_conflict_details(
-    guard: &mut HotkeyInner,
-    key: &str,
-    detail: Option<&macos::ProbeDetail>,
-) {
+fn set_conflict_details(guard: &mut HotkeyInner, key: &str, detail: Option<&macos::ProbeDetail>) {
     if let Some(macos::ProbeDetail::Conflict { source, reason }) = detail {
         guard.conflict_source = Some((*source).to_owned());
         guard.conflict_reason = Some(reason.clone().unwrap_or_else(|| "occupied".to_owned()));
@@ -731,9 +731,7 @@ fn set_conflict_details(
 fn status_from(guard: &HotkeyInner) -> ShortcutStatus {
     let disabled = guard.requested.is_empty();
     let conflict = guard.error.as_deref() == Some("conflict");
-    let suggested_shortcut = conflict
-        .then(|| guard.suggested_shortcut.clone())
-        .flatten();
+    let suggested_shortcut = conflict.then(|| guard.suggested_shortcut.clone()).flatten();
     ShortcutStatus {
         requested: guard.requested.clone(),
         active: guard.active.clone(),
