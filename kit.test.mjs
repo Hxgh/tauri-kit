@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, realpathSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { EXPECTED_ICO_SIZES, inspectIcoBuffer, validateIcoFile } from "./.agents/skills/tauri-kit/scripts/check-icon.mjs";
 
 function fixture(t) {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "kit test "));
@@ -565,6 +566,82 @@ test("全部公共 Rust 源码兼容 edition 2021 与 2024 格式解析", () => 
   }
 });
 
+test("check-icon.mjs 校验 Windows 7 帧 ICO 二进制结构并拒绝畸形图标", () => {
+  const icoPath = join(import.meta.dirname, "demo/icons/icon.ico");
+  const frames = validateIcoFile(icoPath);
+  assert.deepEqual(frames.map(f => f.size), EXPECTED_ICO_SIZES);
+  assert(frames.every(f => f.bitDepth === 32));
+  const cli = spawnSync(
+    process.execPath,
+    [join(import.meta.dirname, ".agents/skills/tauri-kit/scripts/check-icon.mjs"), icoPath],
+    { encoding: "utf8" }
+  );
+  assert.equal(cli.status, 0, cli.stderr + cli.stdout);
+  assert.match(cli.stdout, /^OK /);
+
+  const validBuf = readFileSync(icoPath);
+
+  const badMagic = Buffer.from(validBuf);
+  badMagic.writeUInt16LE(2, 2);
+  assert.throws(() => inspectIcoBuffer(badMagic), /Invalid ICO header/);
+
+  const wrongCount = Buffer.from(validBuf);
+  wrongCount.writeUInt16LE(6, 4);
+  assert.throws(() => inspectIcoBuffer(wrongCount), /Expected 7 ICO frames/);
+
+  const swappedOrder = Buffer.from(validBuf);
+  const entry0 = Buffer.from(swappedOrder.subarray(6, 22));
+  swappedOrder.subarray(22, 38).copy(swappedOrder, 6);
+  entry0.copy(swappedOrder, 22);
+  assert.throws(() => inspectIcoBuffer(swappedOrder), /size mismatch/);
+
+  const bad256 = Buffer.from(validBuf);
+  bad256[6 + 6 * 16] = 128;
+  assert.throws(() => inspectIcoBuffer(bad256), /size mismatch/);
+
+  const badBpp = Buffer.from(validBuf);
+  const firstOff = badBpp.readUInt32LE(6 + 12);
+  badBpp.writeUInt16LE(24, firstOff + 14);
+  assert.throws(() => inspectIcoBuffer(badBpp), /must be 32-bit/);
+
+  const truncated = validBuf.subarray(0, validBuf.length - 10);
+  assert.throws(() => inspectIcoBuffer(truncated), /out of bounds/);
+});
+
+test("隐私与本地规则边界：排除本地补充文件且公开源码不含本机路径", () => {
+  const gitignore = readFileSync(join(import.meta.dirname, ".gitignore"), "utf8").split(/\r?\n/);
+  assert(gitignore.includes("/AGENTS.local.md"), ".gitignore 必须排除 /AGENTS.local.md");
+  const trackedLocal = spawnSync("git", ["ls-files", "--", "AGENTS.local.md"], {
+    cwd: import.meta.dirname,
+    encoding: "utf8",
+  });
+  if (trackedLocal.status === 0) {
+    assert.equal(trackedLocal.stdout.trim(), "", "AGENTS.local.md 不得被 git 追踪");
+  }
+
+  const publicFiles = [
+    "AGENTS.md",
+    "README.md",
+    ".agents/skills/tauri-kit/SKILL.md",
+    "demo/build.sh",
+    "demo/Cargo.toml",
+    "demo/tauri.conf.json",
+    "demo/tauri.windows.conf.json",
+  ];
+  for (const sub of [".agents/skills/tauri-kit/assets", ".agents/skills/tauri-kit/scripts", ".agents/skills/tauri-kit/templates", "demo/src", "demo/web"]) {
+    const dir = join(import.meta.dirname, sub);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isFile()) publicFiles.push(join(sub, entry.name));
+    }
+  }
+  const homePathRe = /(\/Users\/|\/home\/|[A-Za-z]:\\Users\\)[A-Za-z0-9._-]+/;
+  const privKeyRe = /-----BEGIN (RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/;
+  for (const rel of publicFiles) {
+    const text = readFileSync(join(import.meta.dirname, rel), "utf8");
+    assert(!homePathRe.test(text), `公开文件 ${rel} 不得包含本机家目录路径`);
+    assert(!privKeyRe.test(text), `公开文件 ${rel} 不得包含私钥材料`);
+  }
+});
 
 test("示例权限、紧凑顶栏与无拟物化约束", () => {
   const conf = JSON.parse(readFileSync(join(import.meta.dirname, "demo/tauri.conf.json"), "utf8"));
@@ -605,7 +682,8 @@ test("示例权限、紧凑顶栏与无拟物化约束", () => {
 
   const skillMd = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/SKILL.md"), "utf8");
   assert(skillMd.includes("updater") && skillMd.includes("SingleInstance::acquire") && skillMd.includes("Minisign"));
-  assert(skillMd.includes("templates/ci.yml") && skillMd.includes("templates/release.yml"));
+  assert(skillMd.includes("templates/ci.yml") && skillMd.includes("templates/release.yml") && skillMd.includes("check-icon.mjs"));
+  assert(!/\binsen\b/i.test(skillMd), "SKILL.md 不应引用具体下游仓库名");
 
   const ciTpl = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/templates/ci.yml"), "utf8");
   assert(ciTpl.includes("macos-15") && ciTpl.includes("windows-latest") && ciTpl.includes("1.90.0") && ciTpl.includes("concurrency:"));
@@ -635,6 +713,9 @@ test("示例权限、紧凑顶栏与无拟物化约束", () => {
   }
   const macIcon = readFileSync(join(import.meta.dirname, "demo/icon.svg"), "utf8");
   assert(macIcon.includes("#111315") && macIcon.includes("#F8FAFC"));
+  const winIcon = readFileSync(join(import.meta.dirname, "demo/icon-win.svg"), "utf8");
+  assert(/<rect[^>]*x="0"[^>]*y="0"[^>]*width="1024"[^>]*height="1024"[^>]*fill="#111315"/.test(winIcon), "demo/icon-win.svg 应保留铺满画布的纯平圆角底板");
+  assert(winIcon.includes("#F8FAFC") && !/#(484848|7A7A7A)\b/i.test(winIcon), "demo/icon-win.svg 应与 macOS 图标保持同色单色图形");
 
   const demoHtml = readFileSync(join(import.meta.dirname, "demo/web/index.html"), "utf8");
   assert(!demoHtml.includes('id="themeTool"') && !demoHtml.includes('id="langTool"'));

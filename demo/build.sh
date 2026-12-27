@@ -25,19 +25,24 @@ for (const name of readdirSync(src)) {
 }
 ' "$root/web/kit" "$root/dist/kit"
 
-# Render monochrome tray template (18pt @2x = 36x36)
-magick -background none "$root/tray-template.svg" -resize 36x36 -define png:exclude-chunks=date,time PNG32:"$root/icons/tray-template.png"
+for tool in magick sips iconutil node; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "Missing required tool: $tool" >&2; exit 1; }
+done
 
-# Render unplated multi-size Windows icon.ico
+# Render monochrome tray template (18pt @2x = 36x36)
+magick -background none "$root/tray-template.svg" -resize 36x36 -depth 8 -define png:exclude-chunks=date,time PNG32:"$root/icons/tray-template.png"
+
+# Render full-bleed plated multi-size Windows icon.ico
 win_pngs=()
 for sz in 16 24 32 48 64 128 256; do
   out="$root/target/icon-win-${sz}.png"
   mkdir -p "$root/target"
-  magick -background none "$root/icon-win.svg" -resize "${sz}x${sz}" PNG32:"$out"
+  magick -background none "$root/icon-win.svg" -resize "${sz}x${sz}" -depth 8 -define png:exclude-chunks=date,time PNG32:"$out"
   win_pngs+=("$out")
 done
 magick "${win_pngs[@]}" "$root/icons/icon.ico"
 rm -f "${win_pngs[@]}"
+node "$kit_dir/scripts/check-icon.mjs" "$root/icons/icon.ico"
 
 # Render macOS rounded-plate squircle icon.icns and fallback icon.png
 magick -background none "$root/icon.svg" -resize 512x512 -define png:exclude-chunks=date,time PNG32:"$root/icons/icon.png"
