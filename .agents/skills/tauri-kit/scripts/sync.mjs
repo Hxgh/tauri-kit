@@ -2,12 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve, dirname } from "node:path";
 
-const [mode, target, ...names] = process.argv.slice(2);
+const [mode, target, ...args] = process.argv.slice(2);
+const requireCurrent = mode === "check" && args.includes("--require-current");
+const names = requireCurrent ? args.filter(arg => arg !== "--require-current") : args;
 const files = [
   "theme.css", "layout.css", "settings.ts", "i18n.ts", "panel.ts",
   "window.rs", "lifecycle.rs", "shortcuts.rs", "updater.rs",
   "macos.rs", "windows.rs", "shell.rs", "hotkey.rs", "update.rs",
-  "LICENSE",
+  "update_verify.rs", "release-meta.mjs", "release-verify.mjs",
+  "release-pack.mjs", "release-publish.mjs", "LICENSE",
 ];
 const hash = data => createHash("sha256").update(data).digest("hex");
 const stat = path => lstatSync(path, { throwIfNoEntry: false });
@@ -25,7 +28,7 @@ function replace(path, data) {
 
 function sync() {
   if (!["check", "apply"].includes(mode) || !target || !isAbsolute(target) || !names.length)
-    throw Error("sync.mjs check|apply <绝对目录> <模块名...|--tracked>");
+    throw Error("sync.mjs check|apply <绝对目录> <模块名...|--tracked> [check: --require-current]");
   const dir = resolve(target);
   if (realpathSync(dirname(dir)) !== dirname(dir))
     throw Error("请使用目标父目录的真实路径");
@@ -42,6 +45,7 @@ function sync() {
   if (!selected.length) throw Error("没有已同步模块，请先指定模块名");
   const changes = [];
   let conflict = false;
+  let pending = false;
   for (const name of new Set([...selected, "LICENSE"])) {
     const file = files.find(f => f.split(".")[0] === name);
     if (!file) throw Error("未知模块 " + name);
@@ -57,10 +61,12 @@ function sync() {
     else if (current === previous) action = "update";
     else { action = "conflict"; conflict = true; }
     console.log(action, file, next.slice(0, 12));
+    if (action !== "current") pending = true;
     if (action === "add" || action === "update") changes.push({path, source});
     saved[file] = next;
   }
   if (conflict) return 2;
+  if (requireCurrent && pending) return 3;
   if (mode === "apply") {
     const data = JSON.stringify(saved, null, 2) + "\n";
     if (!stat(dir)) mkdirSync(dir);

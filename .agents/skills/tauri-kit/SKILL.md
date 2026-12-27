@@ -8,7 +8,7 @@ description: Syncs, integrates, and verifies the shared Tauri 2 desktop foundati
 公共源码在 `assets/`，同步后目标项目独立构建。共用策略、控件行为和平台适配在基座维护，业务偏好、权限、窗口组织和品牌内容留在宿主。
 
 1. 先看目标仓的项目规则、工作区改动与 `.tauri-kit.json`。前端和 Rust 目录分开操作，路径使用真实绝对路径。多仓任务先逐个检查，按授权范围写入。
-2. 运行 `node "<skill_dir>/scripts/sync.mjs" check <目标目录> --tracked` 检查已接入模块。首次接入或调整选型时，将 `--tracked` 换成明确的模块名。检查只读，退出码 `0` 仍可能有待更新项。
+2. 运行 `node "<skill_dir>/scripts/sync.mjs" check <目标目录> --tracked` 检查已接入模块；下游 CI 可追加 `--require-current` 做离线零漂移校验（全为 `current` 返回 `0`，有待更新/新增/登记项返回 `3`，冲突返回 `2`，参数/路径/记录错误返回 `1`）。首次接入或调整选型时，将 `--tracked` 换成明确的模块名。检查只读，不加 `--require-current` 时退出码 `0` 仍可能有待更新项。
 3. `conflict`（退出码 `2`）表示本地修改或删除，本批不写入。对照本地实现与 `assets/`，尽量把项目差异移至宿主。保留定制的模块可暂缓，明确列名同步其余模块，勿重写记录绕过冲突。退出码 `1` 时检查参数、路径和记录。
 4. 确认范围后用相同参数将 `check` 换成 `apply`，再复查选定项是否均为 `current`。`add` 新增，`update` 升级，`adopt` 仅登记相同内容。连同 SHA-256 记录和自动附带的 MIT `LICENSE` 一起提交，保留下游第三方声明。
 
@@ -16,17 +16,36 @@ description: Syncs, integrates, and verifies the shared Tauri 2 desktop foundati
 
 - 零依赖 Rust 核心可单独用 `rustc` 验证。全部公共 Rust 源码按 Rust 2024 风格格式化，同时保持 Rust edition 2021+ 语法兼容（edition 2021 宿主按需在模块声明处使用 `#[rustfmt::skip]`，勿改写同步文件破坏 SHA-256 记录）。窗口几何用 `window`，单实例、托盘与自启策略用 `lifecycle`，快捷键用 `shortcuts`，更新策略用 `updater`。
 - 平台适配用 `macos` 和 `windows`。单主窗加托盘可选 `shell`，依赖 `window lifecycle macos windows`。独立 core、多窗口或标签页项目保留自身生命周期，按需复用策略。macOS 标签页可将 ⌘W 留给当前标签。
-- `hotkey` 依赖 `shortcuts macos`。`update` 依赖 `updater`、`minisign-verify` 和 `base64`，Windows 安装与渠道识别还需 `lifecycle windows` 及 `windows-sys` 的 `Win32_System_Registry`。适配层按 `crate::kit` 引用，依赖和权限参照基座 `demo/` 按需配置。
+- `hotkey` 依赖 `shortcuts macos`。`update_verify` 是零网络、无 Tauri 依赖的独立 Rust 校验模块（仅依赖 `minisign-verify`、`base64`、`sha2`），供自研更新器或要求网络代码目录隔离的宿主直接复用。`update` 依赖 `updater`、`update_verify`、`lifecycle` 和 `windows`（Windows 安装与渠道识别还需 `windows-sys` 的 `Win32_System_Registry`）。适配层按 `crate::kit` 引用，依赖和权限参照基座 `demo/` 按需配置。
+- 可同步发布脚本模块包括 `release-meta`、`release-verify`、`release-pack`、`release-publish`，统一同步至宿主 `scripts/kit/` 并由宿主 `release.config.json` 驱动；禁止宿主手工魔改 `scripts/kit/`。
 - 前端按需选 `theme layout settings i18n panel`。已有设计系统时可单独使用行为模块。随系统外观变化时用 `watchSystemTheme` 更新解析后的外观，保留用户的 `system` 偏好。窗口或组件销毁时清理主题、分区与更新监听。
 
 ## 验证与发布
 
 - 基座改动后运行 `node --test`，构建并实测 `demo`。macOS 用 `bash demo/build.sh` 构建，更新演练用 `"demo/Tauri Kit.app/Contents/MacOS/kit-preview" --mock-update`，检查发现、下载、校验、模拟安装和版本显示。退出应用，确认无残留进程。模拟安装不替换应用包。
-- 下游在各自仓库独立验证受影响的前端、Rust 和打包流程。保留已有隐私与合规检查，包括适用的工作树和 `git archive` 检查。交付时区分已验证平台、未测项和保留的本地差异。
-- `templates/ci.yml` 与 `templates/release.yml` 按项目包名、构建脚本、产物名与签名流程调整。双平台共享版本信息。保留 Actions SHA 固定、最小权限、临时钥匙串清理、macOS 签名与 `-unsigned` 区分、Windows NSIS/MSI 产物映射。
-- 更新包发布认证默认走 **Tauri 兼容的 Minisign 签名**（无需付费 Apple Developer ID / Windows Authenticode 证书）：每个应用独立执行 `pnpm dlx @tauri-apps/cli@2.13.1 signer generate -w "$HOME/.tauri/<app>.key"` 生成密钥对，`.key` 与口令仅存入受保护 `release` Environment 的 `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，`.key.pub` 提交宿主仓库并通过 `ManagerState::new(config).with_minisign_pubkey(include_str!(...))` 编译进客户端（空值或非法公钥直接报错）。
-- `templates/release.yml` 采用 `windows-release` → `macos-release` → `sign-release` → `publish-release` 隔离流水线：`concurrency` 设 `cancel-in-progress: false`，手动演练默认 `publish_release: false`；构建 job 仅 `contents: read` 且不接触 Minisign 更新私钥，Apple 签名与公证凭据各自严格全有或全无（部分配置直接失败，避免静默降级）；`sign-release` 使用 `tauri signer sign --app-version "$VERSION" "$file"` 为全部安装包生成 `.sig`，强校验已提交公钥并用纯 Node.js Ed25519 对安装包数据、全局 `trusted comment` 签名及 `file:`/`version:` 绑定做真实验签，校验双平台完整产物集并写入 `latest.json`（NSIS 两键共享同一签名），`SHA256SUMS.txt` 仅统计安装包并自校验；`publish-release` 核对 tag 指向当前 `HEAD`、拒绝覆盖已存在 Release、预发布永不设 `latest` 且稳定版不倒退 `latest`。可选补充 `actions/attest-build-provenance` 作为独立来源审计。
-- 首次手动下载安装仍会触发未购证书应用的 Gatekeeper / SmartScreen 提示，Minisign 仅认证已安装客户端后续更新的发布者身份；老版本迁移须走两阶段（先发带 `signature`/`.sig` 与完整旧平台键的兼容版，再发内置公钥的强制验签版）；轮换私钥时仅发一次过渡版无法覆盖长期离线客户端，须保留旧钥升级路径或提供可信手动升级方案。
+- 下游在各自仓库独立验证受影响的前端、Rust 和打包流程，并在 CI 中用 `sync.mjs check <目录> --tracked --require-current` 守住零漂移。保留已有隐私与合规检查，包括适用的工作树和 `git archive` 检查。交付时区分已验证平台、未测项和保留的本地差异。
+
+### 全平台零付费证书发布、签名与溯源规范
+
+无付费 Apple / Windows 开发者账号时，发布安全必须拆开**三层信任**并各自独立守住边界：
+
+1. **OS 首次安装信任**：不购买付费开发者账号，诚实面对系统安全提示，不使用绕过承诺或自签根证书欺骗系统。
+2. **应用内更新认证**：桌面端使用每应用独立的 Minisign 公私钥；Android 端以原生 APK 签名证书 + 包名 + 递增 `versionCode` 作为信任连续性，默认不重复叠加 Minisign。
+3. **构建溯源与完整性**：统一生成 `SHA256SUMS.txt`（仅统计安装包并自校验）；公开仓库启用 GitHub 原生免费 `actions/attest` v4 生成构建溯源证明；启用 **GitHub Immutable Releases**，草稿上传核对完产物与摘要后再公开。
+
+**分平台要求：**
+
+- **macOS**：坚持由内向外 ad-hoc 签名（产物以 `-unsigned` 区分）并执行 `codesign --verify --deep --strict`。首次手动安装路径为「拖入 Applications → 系统设置 → 隐私与安全性 → 仍要打开」；明确**不承诺** Homebrew 个人 tap、`--no-quarantine` 或 Control-click 可绕过 macOS 15+ Gatekeeper。后续应用内更新必须先完成 Minisign、bundle ID、版本与 `codesign` 校验，再处理暂存包隔离属性（严禁在校验前清除 `com.apple.quarantine`）。如可选配置 Apple 签名或公证凭据，须各自严格全有或全无，避免静默降级。
+- **Windows**：默认无商业 Authenticode 签名（NSIS 为默认安装包，按需保留 MSI）；不分发要求用户安装根证书的自签证书。开源项目可按需单仓评估免费 SignPath Foundation；若启用，签名与校验顺序须严格满足 `Authenticode → Minisign → SHA-256 → Attestation`。WinGet / Scoop 仅作为分发通道，不是签名替代。更新安装器交接须通过环境变量传参并在启动安装器前复核 SHA-256。
+- **Android**：每个应用独立维护长期离线的免费 `keytool` PKCS12 keystore（`ANDROID_KEYSTORE_*` 凭据严格全有或全无，公开 Release 含预发布一律禁止 debug APK）。打包与门禁顺序固定为：`zipalign -P 16 -f 4` → `apksigner sign` → `apksigner verify`（比对入仓正式证书 SHA-256 指纹）→ `zipalign -c -P 16 4` → 校验全部 `.so` 的 16 KB ELF LOAD 对齐、包名、`versionCode` 与非 debuggable。客户端拉起安装前必须以本地已安装应用身份为信任根，校验同包名、同签名证书且 `versionCode` 严格递增。注：Android 2026–2027 开发者验证政策可能收紧未来侧载安装流程，文档须客观提示。
+
+**统一流水线、Secrets 与迁移：**
+
+- 流水线模板（`templates/release.yml` 与 `templates/ci.yml`，按宿主 `release.config.json` 适配）采用隔离拓扑：`meta → 并行原生平台构建 → sign-and-package (ubuntu-latest, environment: release) → attest (ubuntu-latest, OIDC) → publish (ubuntu-latest, 仓库级串行锁, 仅此 job 持 contents: write)`。
+- 发布安全护栏：`concurrency` 设 `cancel-in-progress: false`；手动演练 `publish_release` 默认 `false`；禁止 CI 改写版本文件；`publish` 核对 tag 指向当前 `HEAD`、拒绝覆盖已存在的正式或草稿 Release、预发布永不设 `latest`，并按远端已公开稳定 Release 计算 `make_latest`（避免倒退）。
+- 密钥管理：每个应用独立执行 `pnpm dlx @tauri-apps/cli@2.13.1 signer generate -w "$HOME/.tauri/<app>.key"`；Minisign 私钥/口令（`TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）与 `ANDROID_KEYSTORE_*` 仅存入受保护的 `release` Environment，构建 job 不接触发布私钥。`.key.pub` 提交宿主仓库并通过 `with_minisign_pubkey(include_str!(...))` 编译进客户端（空值或非法公钥直接报错）。
+- `release.config.json` 支持 `minisign: "required" | "optional"` 两档：具备应用内更新能力的桌面宿主使用 `"required"`；仅跳转 Release 不自更新的宿主可使用 `"optional"`。`sign-and-package` 用 `tauri signer sign --app-version "$VERSION" "$file"` 生成 `.sig`，并校验公钥、`trusted comment` 的 `file:`/`version:` 绑定及 `latest.json`（NSIS 多键共享同一签名）。
+- 老客户端强制验签迁移遵循三阶段：**A（发布端先行）**先发带 `.sig` / `signature` 与完整旧平台键的兼容版 → **B（客户端强制内置公钥）**发布启用 `with_minisign_pubkey` 的客户端版本 → **C（真实升级闭环）**验证旧版经兼容版升至强制验签版及后续增量更新均闭环通过。私钥轮换须保留旧钥升级路径或提供可信手动升级说明，单次过渡版无法覆盖长期离线客户端。
 
 ## 桌面行为验收
 
@@ -35,7 +54,7 @@ description: Syncs, integrates, and verifies the shared Tauri 2 desktop foundati
 - **逻辑几何恢复**：以逻辑像素持久化窗口位置、尺寸与最大化状态；重开时经 `window::compute_restore` 校验是否与任一显示器有效相交，否则回落主屏工作区居中，并在缩放或重置时发出 `window-size-changed`。
 - **自启边界**：仅在 `RunAtLoad` / `Run` 且可执行文件存在时视为启用；写入前在 `lifecycle` 与平台层（`macos::set_launch_agent` / `windows::set_run_key`）共同校验路径不在 `/target/`、`/Volumes/`、`/AppTranslocation/`（macOS 额外校验位于 `*.app/Contents/MacOS/` 内）；非安装位置运行时保留原有偏好与系统启动项不被误删。
 - **全局快捷键**：支持单键、`Shift+键` 与功能键（macOS 覆盖 `F1–F20`，Windows 支持 `F1–F24`），不强制修饰键（仅拒空输入与含 `Escape` 的快捷键）；点击录入框前通过 `begin_recording` 暂停当前热键并在取消/失焦/关闭时恢复；全部状态切换由 `op_lock` 串行化，仅 `init`（开启 `auto_fallback`）与 `restore_default` 沿回退列表自动选取，用户自定义键冲突时返回 `conflict:{reason}` 并尝试恢复原键（恢复失败清空 `active` 并上报真实状态与可用建议键）；macOS 将不可配置系统键由 `hard_system_conflict` 拦截，可配置系统键（Spotlight / Finder Search / 截图）交给 `CopySymbolicHotKeys` 与 `RegisterEventHotKey(..., kEventHotKeyExclusive, ...)` 实时探测；快捷键展示优先渲染为按键胶囊（macOS 用 `⌘⌥⌃⇧`，Windows 用 `Win` / `Ctrl` / `Alt` / `Shift`）。
-- **自动更新**：三层回退检查 -> 允许自定义域名仅限测试注入，默认仅放行 GitHub 官方与 CDN 域名且逐跳校验重定向与元数据/签名大小上限；提交检查前校验 `state_rev` 与保护态（`Checking`/`Downloading`/`Paused`/`Ready`/`Installing`/`RestartRequired`），静默失败与并发检查均不覆盖活跃或保护态；下载支持 `Range`/`If-Range` 暂停恢复与限频进度事件；配置 `with_minisign_pubkey` 后在全部缓存命中、下载完成、416 恢复和安装前入口流式校验非空、声明大小、SHA-256、Minisign 签名及 `trusted comment` 的版本与文件名绑定（签名格式错误或缺失均 fail-closed，不降级 SHA-only）；宿主可通过 `with_before_install` 拦截未保存草稿或忙碌态；macOS 安装前强制执行 `codesign --verify --deep --strict`（含 ad-hoc 包）与可选 `TeamIdentifier` 校验，通过后才清除 `com.apple.quarantine`，同卷暂存并优先 `renamex_np(RENAME_SWAP)` 原子交换，回滚失败保留 `.kit-recovery-backup-*` / 标记目录；Windows 按 Uninstall 注册表与 `uninstall.exe` 区分 NSIS/MSI 渠道，PowerShell 经环境变量传参并在启动安装器前复核 SHA-256；`ErrorStage::Install` 支持重试且缓存损坏时清缓存并回落 `ErrorStage::Download`；启动时自动清扫旧版本安装包、`.part` 与未标记临时暂存目录。前端更新状态判断、百分比计算与定时/回前台检查生命周期复用 `panel.ts` 导出的 `isActionableUpdateState` / `getUpdatePercent` / `shouldRecheckUpdate` / `startUpdateLifecycle`。
+- **自动更新**：三层回退检查 -> 允许自定义域名仅限测试注入，默认仅放行 GitHub 官方与 CDN 域名且逐跳校验重定向与元数据/签名大小上限；提交检查前校验 `state_rev` 与保护态（`Checking`/`Downloading`/`Paused`/`Ready`/`Installing`/`RestartRequired`），静默失败与并发检查均不覆盖活跃或保护态；下载支持 `Range`/`If-Range` 暂停恢复与限频进度事件；配置 `with_minisign_pubkey` 后在全部缓存命中、下载完成、416 恢复和安装前入口流式校验非空、声明大小、SHA-256、Minisign 签名及 `trusted comment` 的版本与文件名绑定（签名格式错误或缺失均 fail-closed，不降级 SHA-only）；宿主可通过 `with_before_install` 拦截未保存草稿或忙碌态；macOS 安装前强制先完成 Minisign、bundle ID、版本与 `codesign --verify --deep --strict`（含 ad-hoc 包）及可选 `TeamIdentifier` 校验，通过后才清除 `com.apple.quarantine`，同卷暂存并优先 `renamex_np(RENAME_SWAP)` 原子交换，回滚失败保留 `.kit-recovery-backup-*` / 标记目录；Windows 按 Uninstall 注册表与 `uninstall.exe` 区分 NSIS/MSI 渠道，PowerShell 经环境变量传参并在启动安装器前复核 SHA-256；`ErrorStage::Install` 支持重试且缓存损坏时清缓存并回落 `ErrorStage::Download`；启动时自动清扫旧版本安装包、`.part` 与未标记临时暂存目录。前端更新状态判断、百分比计算与定时/回前台检查生命周期复用 `panel.ts` 导出的 `isActionableUpdateState` / `getUpdatePercent` / `shouldRecheckUpdate` / `startUpdateLifecycle`。
 
 ## 窗口、控件与品牌规范
 

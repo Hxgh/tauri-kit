@@ -12,106 +12,72 @@ on:
         required: false
         type: string
       publish_release:
-        description: "Sign artifacts and create/update GitHub Release (false runs unsigned build check only)"
+        description: "Sign artifacts and create GitHub Release (false runs unsigned build check only)"
         required: false
         default: false
         type: boolean
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref }}
+  group: "release-${{ inputs.tag || github.ref }}"
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  windows-release:
+  meta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: { contents: read }
     outputs:
       tag: ${{ steps.info.outputs.tag }}
       version: ${{ steps.info.outputs.version }}
-      bundle_version: ${{ steps.info.outputs.bundle_version }}
-      prerelease: ${{ steps.info.outputs.prerelease }}
       repo: ${{ steps.info.outputs.repo }}
-    name: Windows 10/11 (x64)
-    runs-on: windows-latest
-    timeout-minutes: 30
-    env:
-      NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+      publish_release: ${{ steps.info.outputs.publish_release }}
+      prerelease: ${{ steps.info.outputs.prerelease }}
+      make_latest: ${{ steps.info.outputs.make_latest }}
     steps:
       - name: Check out source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
           package-manager-cache: false
-
-      - name: Compute release metadata
-        id: info
-        shell: bash
+      # Adapt the host privacy gate for both workspace and exported source:
+      # - run: |
+      #     node scripts/check-public.mjs
+      #     archive="$(mktemp -d)"
+      #     trap 'rm -rf "$archive"' EXIT
+      #     git archive HEAD | tar -x -C "$archive"
+      #     node scripts/check-public.mjs --tree "$archive"
+      - id: info
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
-          PUBLISH_RELEASE: ${{ github.event_name == 'push' || inputs.publish_release }}
-          REF_NAME: ${{ github.ref_name }}
-          EVENT_NAME: ${{ github.event_name }}
-          REPO_NAME: ${{ github.event.repository.name }}
-          RUN_NUMBER: ${{ github.run_number }}
-          GITHUB_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          repo_lower="$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')"
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            tag="$REF_NAME"
-          elif [[ -n "$INPUT_TAG" ]]; then
-            tag="$INPUT_TAG"
-          else
-            pkg_ver="$(awk -F'"' '/^version =/{print $2; exit}' src-tauri/Cargo.toml)"
-            tag="v${pkg_ver}-build.${RUN_NUMBER}"
-          fi
-          version="${tag#v}"
-          number='(0|[1-9][0-9]*)'
-          pre='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
-          build='[0-9A-Za-z-]+'
-          if [[ ! "$version" =~ ^$number\.$number\.$number(-$pre(\.$pre)*)?(\+$build(\.$build)*)?$ ]]; then
-            echo "Invalid release version" >&2
-            exit 1
-          fi
-          bundle_version="${version%%[-+]*}"
-          prerelease=false
-          if [[ "${version%%+*}" == *-* ]]; then
-            prerelease=true
-            bundle_version=""
-          fi
-          if [[ "$PUBLISH_RELEASE" == "true" ]]; then
-            if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-              echo "Tag ${tag} does not exist in git; refusing to publish" >&2
-              exit 1
-            fi
-            tag_sha="$(git rev-list -n 1 "refs/tags/${tag}")"
-            if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
-              echo "Tag ${tag} points to ${tag_sha}, not current HEAD ${GITHUB_SHA}" >&2
-              exit 1
-            fi
-          fi
-          if [[ "$prerelease" == "false" ]]; then
-            cargo_ver="$(awk -F'"' '/^version =/{print $2; exit}' src-tauri/Cargo.toml)"
-            tauri_ver="$(node -e "console.log(JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version || '')")"
-            if [[ "$cargo_ver" != "$bundle_version" || "$tauri_ver" != "$bundle_version" ]]; then
-              echo "Version mismatch for stable release ${tag}: Cargo.toml=${cargo_ver}, tauri.conf.json=${tauri_ver}, expected=${bundle_version}" >&2
-              exit 1
-            fi
-          fi
-          {
-            echo "tag=$tag"
-            echo "version=$version"
-            echo "bundle_version=$bundle_version"
-            echo "prerelease=$prerelease"
-            echo "repo=$repo_lower"
-          } >> "$GITHUB_OUTPUT"
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: node scripts/kit/release-meta.mjs --config release.config.json
+
+  windows-build:
+    needs: meta
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions: { contents: read }
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
 
       - name: Install pnpm
         shell: bash
@@ -137,39 +103,40 @@ jobs:
       - name: Collect Windows release artifacts
         shell: pwsh
         env:
-          REPO: ${{ steps.info.outputs.repo }}
-          VERSION: ${{ steps.info.outputs.version }}
+          REPO: ${{ needs.meta.outputs.repo }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
-          $nsis = Get-ChildItem -Path src-tauri/target/release/bundle/nsis -Filter "*.exe" | Select-Object -First 1
-          if (-not $nsis) { throw "Missing NSIS installer artifact" }
-          Copy-Item -LiteralPath $nsis.FullName "dist-release/${env:REPO}_${env:VERSION}_x64-setup.exe"
-          $msi = Get-ChildItem -Path src-tauri/target/release/bundle/msi -Filter "*.msi" | Select-Object -First 1
-          if (-not $msi) { throw "Missing MSI installer artifact" }
-          Copy-Item -LiteralPath $msi.FullName "dist-release/${env:REPO}_${env:VERSION}_x64_en-US.msi"
+          $nsis = @(Get-ChildItem -File src-tauri/target/release/bundle/nsis -Filter "*.exe")
+          $msi = @(Get-ChildItem -File src-tauri/target/release/bundle/msi -Filter "*.msi")
+          if (-not ($nsis.Count -eq 1 -and $msi.Count -eq 1)) { throw "Expected exactly one NSIS and one MSI" }
+          Copy-Item -LiteralPath $nsis[0].FullName "dist-release/${env:REPO}_${env:VERSION}_windows-x64-setup.exe"
+          Copy-Item -LiteralPath $msi[0].FullName "dist-release/${env:REPO}_${env:VERSION}_x64_en-US.msi"
 
       - name: Upload Windows release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-x64
           path: dist-release/*
+          if-no-files-found: error
 
-  macos-release:
+  macos-build:
+    permissions: { contents: read }
     name: macOS 15+ (Apple Silicon)
-    needs: windows-release
+    needs: meta
     runs-on: macos-15
     timeout-minutes: 30
     env:
       NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
     steps:
       - name: Check out source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
           package-manager-cache: false
@@ -190,8 +157,8 @@ jobs:
 
       - name: Build macOS app & DMG
         env:
-          REPO: ${{ needs.windows-release.outputs.repo }}
-          VERSION: ${{ needs.windows-release.outputs.version }}
+          REPO: ${{ needs.meta.outputs.repo }}
+          VERSION: ${{ needs.meta.outputs.version }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_SIGN_ID: ${{ secrets.APPLE_SIGN_ID }}
           APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
@@ -223,7 +190,7 @@ jobs:
             exit 1
           fi
 
-          # Default path builds ad-hoc signed (-unsigned) bundles verified by Minisign in sign-release.
+          # Default path builds ad-hoc signed (-unsigned) bundles verified by Minisign in sign-and-package.
           # Apple Developer ID signing remains optional when all signing secrets are configured.
           if [[ "$sign_count" -eq 3 ]]; then
             keychain="$RUNNER_TEMP/signing.keychain-db"
@@ -248,408 +215,135 @@ jobs:
           rm -f "$RUNNER_TEMP/cert.p12"
 
       - name: Upload macOS release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos-arm64
           path: dist-release/*
+          if-no-files-found: error
 
-  sign-release:
-    name: Sign Release & Build Manifest
-    needs: [windows-release, macos-release]
-    if: github.event_name == 'push' || inputs.publish_release
-    runs-on: macos-15
+  # Optional android-build (needs: meta, contents: read): require all ANDROID_KEYSTORE_*
+  # credentials or none. Never upload a debug APK to a public Release.
+  # Check 16KB ELF alignment for every native library, zipalign -P 16 -f 4
+  # before signing, then apksigner verify --verbose --print-certs.
+  # Add the job to needs below, upload release-android and pass --android-meta separately.
+
+  sign-and-package:
+    needs: [meta, windows-build, macos-build]
+    if: needs.meta.outputs.publish_release == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions:
-      contents: read
     environment: release
+    permissions: { contents: read }
     env:
-      NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+      TAG: ${{ needs.meta.outputs.tag }}
+      VERSION: ${{ needs.meta.outputs.version }}
     steps:
       - name: Check out source
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
           package-manager-cache: false
-
-      - name: Install Tauri CLI
-        run: npm install --global @tauri-apps/cli@2.13.1
-
-      - name: Download Windows release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-windows-x64
-          path: dist-release
-
-      - name: Download macOS release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: release-macos-arm64
-          path: dist-release
-
-      - name: Sign release artifacts with Minisign
+          pattern: release-*
+          path: incoming
+          merge-multiple: false
+      - name: Collect without overwriting and plan signatures
+        run: |
+          set -euo pipefail
+          shopt -s dotglob nullglob
+          mkdir dist-release
+          for file in incoming/*/*; do
+            test -f "$file" && test ! -L "$file" && test ! -e "dist-release/${file##*/}" || exit 1
+            mv "$file" dist-release/
+          done
+          node scripts/kit/release-pack.mjs --plan-sign --config release.config.json \
+            --dir dist-release --tag "$TAG" --version "$VERSION" > "$RUNNER_TEMP/sign-list"
+      - run: npm install --global @tauri-apps/cli@2.13.1
+      - name: Sign desktop installers
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          VERSION: ${{ needs.windows-release.outputs.version }}
-          REPO_FULL: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [[ -z "${TAURI_SIGNING_PRIVATE_KEY}" ]]; then
-            echo "Missing TAURI_SIGNING_PRIVATE_KEY secret; refusing to publish unsigned update artifacts" >&2
-            exit 1
-          fi
-          prefix="$(printf '%s' "${REPO_FULL#*/}" | tr '[:upper:]' '[:lower:]')_${VERSION}"
-          allowed_suffixes=(
-            "_macos-arm64.app.tar.gz"
-            "_macos-arm64-unsigned.app.tar.gz"
-            "_macos-arm64.dmg"
-            "_macos-arm64-unsigned.dmg"
-            "_x64-setup.exe"
-            "_x64_en-US.msi"
-          )
-          count=0
-          for path in dist-release/*; do
-            [[ -e "$path" ]] || continue
-            name="$(basename "$path")"
-            if [[ -L "$path" || ! -f "$path" || ! -s "$path" ]]; then
-              echo "Unexpected or empty release artifact: $name" >&2
-              exit 1
-            fi
-            ok=false
-            for suffix in "${allowed_suffixes[@]}"; do
-              if [[ "$name" == "${prefix}${suffix}" ]]; then
-                ok=true
-                break
-              fi
-            done
-            if [[ "$ok" != "true" ]]; then
-              echo "Unexpected release artifact before signing: $name" >&2
-              exit 1
-            fi
-            tauri signer sign --app-version "$VERSION" "$path"
-            count=$((count + 1))
-          done
-          if [[ "$count" -eq 0 ]]; then
-            echo "No platform artifacts to sign" >&2
-            exit 1
-          fi
-
-      - name: Generate checksums, latest.json & release body
-        env:
-          TAG: ${{ needs.windows-release.outputs.tag }}
-          VERSION: ${{ needs.windows-release.outputs.version }}
-          REPO_FULL: ${{ github.repository }}
-          UPDATE_PUBKEY_PATH: src-tauri/update.key.pub
-        run: |
-          set -euo pipefail
-          prev_tag="$(git tag -l 'v*' --merged HEAD --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
-          if [[ -n "$prev_tag" ]]; then
-            changelog="$(git log --no-merges --pretty=format:'- %s' "${prev_tag}..HEAD" | head -n 40 || true)"
-          else
-            changelog="$(git log --no-merges --pretty=format:'- %s' -n 20 || true)"
-          fi
-          if [[ -z "$changelog" ]]; then
-            changelog="- Maintenance and stability updates"
-          fi
-          export KIT_CHANGELOG="$changelog"
-
+          # For hosts with minisign: "optional" that intentionally skip signing, pass --skip-sign above and omit this step.
+          : "${TAURI_SIGNING_PRIVATE_KEY:?Missing signing key}"
           cd dist-release
-          node --input-type=module - <<'JS'
-          import fs from 'node:fs';
-          import path from 'node:path';
-          import { createHash, createPublicKey, verify } from 'node:crypto';
-          const { TAG: tag, VERSION: version, REPO_FULL: repo } = process.env;
-          const notes = (process.env.KIT_CHANGELOG || '').trim();
-          if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || (tag !== 'v' + version && tag !== version)) {
-            throw new Error('Invalid release repository or version');
-          }
-          const prefix = repo.split('/')[1].toLowerCase() + '_' + version;
-          const map = {
-            'darwin-aarch64': '_macos-arm64.app.tar.gz',
-            'darwin-aarch64-unsigned': '_macos-arm64-unsigned.app.tar.gz',
-            'darwin-aarch64-dmg': '_macos-arm64.dmg',
-            'darwin-aarch64-unsigned-dmg': '_macos-arm64-unsigned.dmg',
-            'windows-x86_64': '_x64-setup.exe',
-            'windows-x86_64-nsis': '_x64-setup.exe',
-            'windows-x86_64-msi': '_x64_en-US.msi',
-          };
-          const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
-          const normalizeVer = raw => raw.trim().replace(/^[vV]/, '');
-          const parseMinisignPubkey = raw => {
-            const decoded = Buffer.from(raw, 'base64').toString('utf8');
-            const lines = decoded.trimEnd().split(/\r?\n/);
-            if (lines.length !== 2 || !lines[0].startsWith('untrusted comment:')) {
-              throw new Error('Invalid Minisign public key');
-            }
-            const bin = Buffer.from(lines[1].trim(), 'base64');
-            if (bin.length !== 42 || bin.subarray(0, 2).toString('ascii') !== 'Ed') {
-              throw new Error('Invalid Minisign public key payload');
-            }
-            const keyId = bin.subarray(2, 10).toString('hex');
-            const keyObject = createPublicKey({
-              key: Buffer.concat([ED25519_SPKI_PREFIX, bin.subarray(10, 42)]),
-              format: 'der',
-              type: 'spki',
-            });
-            return { keyId, keyObject };
-          };
-          const parseMinisignSig = (raw, label) => {
-            const decoded = Buffer.from(raw, 'base64').toString('utf8');
-            const lines = decoded.trimEnd().split(/\r?\n/);
-            if (
-              lines.length !== 4 ||
-              !lines[0].startsWith('untrusted comment:') ||
-              !lines[2].startsWith('trusted comment: ')
-            ) {
-              throw new Error(`Invalid Minisign ${label}`);
-            }
-            const bin = Buffer.from(lines[1].trim(), 'base64');
-            if (bin.length !== 74) {
-              throw new Error(`Invalid Minisign ${label} payload`);
-            }
-            const alg = bin.subarray(0, 2).toString('ascii');
-            if (alg !== 'ED' && alg !== 'Ed') {
-              throw new Error(`Unsupported Minisign algorithm in ${label}: ${alg}`);
-            }
-            const keyId = bin.subarray(2, 10).toString('hex');
-            const sigBytes = bin.subarray(10, 74);
-            const tcBody = lines[2].slice('trusted comment: '.length);
-            const globalSig = Buffer.from(lines[3].trim(), 'base64');
-            if (globalSig.length !== 64) {
-              throw new Error(`Invalid Minisign global signature in ${label}`);
-            }
-            return { alg, keyId, sigBytes, tcBody, globalSig };
-          };
-          const validateTrustedComment = (tcBody, expectedFile, expectedVersion, label) => {
-            let fileVal = null;
-            let versionVal = null;
-            for (const part of tcBody.split('\t')) {
-              if (part.startsWith('file:')) {
-                if (fileVal !== null) throw new Error(`Duplicate file field in ${label}`);
-                fileVal = part.slice('file:'.length);
-              } else if (part.startsWith('version:')) {
-                if (versionVal !== null) throw new Error(`Duplicate version field in ${label}`);
-                versionVal = part.slice('version:'.length);
-              }
-            }
-            if (!fileVal || fileVal !== expectedFile) {
-              throw new Error(`Signature file mismatch for ${label}: expected ${expectedFile}, got ${fileVal || '<missing>'}`);
-            }
-            const normExpected = normalizeVer(expectedVersion);
-            const normSigned = versionVal ? normalizeVer(versionVal) : '';
-            if (!normSigned || normSigned !== normExpected) {
-              throw new Error(`Signature version mismatch for ${label}: expected ${normExpected}, got ${normSigned || '<missing>'}`);
-            }
-          };
-
-          let rawPubkey = process.env.UPDATE_PUBKEY?.trim() || '';
-          if (!rawPubkey && process.env.UPDATE_PUBKEY_PATH) {
-            const pubPath = path.resolve('..', process.env.UPDATE_PUBKEY_PATH);
-            if (!fs.existsSync(pubPath) || !fs.lstatSync(pubPath).isFile()) {
-              throw new Error('Missing Minisign public key file: ' + process.env.UPDATE_PUBKEY_PATH);
-            }
-            rawPubkey = fs.readFileSync(pubPath, 'utf8').trim();
-          }
-          if (!rawPubkey) {
-            throw new Error('Missing Minisign public key (set UPDATE_PUBKEY_PATH or UPDATE_PUBKEY)');
-          }
-          const pubkey = parseMinisignPubkey(rawPubkey);
-
-          const entries = fs.readdirSync('.').sort();
-          const artifactNames = new Set();
-          const sigNames = [];
-          for (const name of entries) {
-            const file = fs.lstatSync(name);
-            if (file.isFile() && (name === 'SHA256SUMS.txt' || name === 'latest.json')) continue;
-            if (!file.isFile() || !file.size) {
-              throw new Error('Unexpected or empty release artifact: ' + name);
-            }
-            if (name.endsWith('.sig')) {
-              sigNames.push(name);
-              continue;
-            }
-            const keys = Object.keys(map).filter(k => name.endsWith(map[k]));
-            if (!keys.length || name !== prefix + map[keys[0]]) {
-              throw new Error('Unexpected or empty release artifact: ' + name);
-            }
-            artifactNames.add(name);
-          }
-          for (const sigName of sigNames) {
-            const baseName = sigName.slice(0, -4);
-            if (!artifactNames.has(baseName)) {
-              throw new Error('Orphan signature file: ' + sigName);
-            }
-          }
-          const platforms = {};
-          const sums = [];
-          for (const name of [...artifactNames].sort()) {
-            const file = fs.lstatSync(name);
-            const sigName = name + '.sig';
-            if (!fs.existsSync(sigName) || !fs.lstatSync(sigName).isFile()) {
-              throw new Error('Missing signature file: ' + sigName);
-            }
-            const signature = fs.readFileSync(sigName, 'utf8').trim();
-            if (!signature) {
-              throw new Error('Empty signature file: ' + sigName);
-            }
-            const sig = parseMinisignSig(signature, sigName);
-            if (sig.keyId !== pubkey.keyId) {
-              throw new Error(`Signature key mismatch for ${sigName}: expected ${pubkey.keyId}, got ${sig.keyId}`);
-            }
-            validateTrustedComment(sig.tcBody, name, version, sigName);
-
-            const sha = createHash('sha256');
-            const prehash = sig.alg === 'ED' ? createHash('blake2b512') : null;
-            const chunks = prehash ? null : [];
-            for await (const chunk of fs.createReadStream(name)) {
-              sha.update(chunk);
-              if (prehash) prehash.update(chunk);
-              else chunks.push(chunk);
-            }
-            const dataToVerify = prehash ? prehash.digest() : Buffer.concat(chunks);
-            if (!verify(null, dataToVerify, pubkey.keyObject, sig.sigBytes)) {
-              throw new Error(`Signature verification failed for ${sigName}`);
-            }
-            const globalMsg = Buffer.concat([sig.sigBytes, Buffer.from(sig.tcBody, 'utf8')]);
-            if (!verify(null, globalMsg, pubkey.keyObject, sig.globalSig)) {
-              throw new Error(`Trusted comment signature verification failed for ${sigName}`);
-            }
-
-            const sha256 = sha.digest('hex');
-            sums.push(sha256 + '  ' + name);
-            const url = `https://github.com/${repo}/releases/download/${tag}/${name}`;
-            const keys = Object.keys(map).filter(k => name.endsWith(map[k]));
-            for (const key of keys) platforms[key] = { url, sha256, size: file.size, signature };
-          }
-          if (!Object.keys(platforms).length) throw new Error('No platform artifacts to publish');
-
-          const hasWin = Boolean(platforms['windows-x86_64'] && platforms['windows-x86_64-nsis'] && platforms['windows-x86_64-msi']);
-          const hasMacSigned = Boolean(platforms['darwin-aarch64'] || platforms['darwin-aarch64-dmg']);
-          const hasMacUnsigned = Boolean(platforms['darwin-aarch64-unsigned'] || platforms['darwin-aarch64-unsigned-dmg']);
-          if (hasMacSigned && hasMacUnsigned) {
-            throw new Error('Mixed signed and unsigned macOS artifacts in one release');
-          }
-          const hasMacPair =
-            (Boolean(platforms['darwin-aarch64']) && Boolean(platforms['darwin-aarch64-dmg'])) ||
-            (Boolean(platforms['darwin-aarch64-unsigned']) && Boolean(platforms['darwin-aarch64-unsigned-dmg']));
-          if (!hasWin || !hasMacPair) {
-            throw new Error('Incomplete dual-platform release set: require Windows NSIS+MSI and matching macOS tar.gz+DMG');
-          }
-
-          const manifest = {
-            version,
-            tag,
-            pub_date: new Date().toISOString(),
-            notes,
-            url: `https://github.com/${repo}/releases/tag/${tag}`,
-            platforms,
-          };
-          fs.writeFileSync('SHA256SUMS.txt', sums.join('\n') + '\n');
-          fs.writeFileSync('latest.json', JSON.stringify(manifest, null, 2) + '\n');
-          JS
-
-          shasum -a 256 -c SHA256SUMS.txt
-
-          printf '%s\n' \
-            "### Downloads" \
-            "" \
-            "- **macOS 15+ (Apple Silicon)**: \`*_macos-arm64*.dmg\` / \`*_macos-arm64*.app.tar.gz\`" \
-            "- **Windows 10/11 (x64)**: \`*_x64-setup.exe\` / \`*_x64_en-US.msi\`" \
-            "" \
-            "Verify checksums against \`SHA256SUMS.txt\` (and \`.sig\` Minisign signatures)." \
-            "" \
-            "## What's Changed" \
-            "$changelog" \
-            > release-notes.md
-
-      - name: Upload signed release bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          while IFS= read -r file; do
+            [[ -n "$file" ]] || continue
+            tauri signer sign --app-version "$VERSION" "$file"
+          done < "$RUNNER_TEMP/sign-list"
+      - name: Verify signatures and package
+        run: |
+          set -euo pipefail
+          previous="$(git describe --tags --match 'v*' --exclude "$TAG" --abbrev=0 HEAD 2>/dev/null || true)"
+          git log --no-merges -40 --format='- %s' "${previous:+$previous..}HEAD" > "$RUNNER_TEMP/notes"
+          node scripts/kit/release-pack.mjs --pack --config release.config.json \
+            --dir dist-release --tag "$TAG" --version "$VERSION" --repo "$GITHUB_REPOSITORY" \
+            --notes-file "$RUNNER_TEMP/notes" --require-signatures
+          cd dist-release
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dist
           path: dist-release/*
+          if-no-files-found: error
 
-  publish-release:
-    name: Publish GitHub Release
-    needs: [windows-release, sign-release]
-    if: github.event_name == 'push' || inputs.publish_release
+  attest:
+    needs: sign-and-package
+    if: github.event.repository.visibility == 'public'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions:
-      contents: write
+    permissions: { contents: read, id-token: write, attestations: write }
     steps:
-      - name: Check out source for tag & latest checks
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: release-out
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release-out/*
+            !release-out/release-notes.md
+
+  publish:
+    needs: [meta, sign-and-package, attest]
+    if: >-
+      !cancelled() && needs.meta.outputs.publish_release == 'true' &&
+      needs.sign-and-package.result == 'success' &&
+      (needs.attest.result == 'success' ||
+       (github.event.repository.visibility != 'public' && needs.attest.result == 'skipped'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency: { group: "release-publish", cancel-in-progress: false }
+    permissions: { contents: write }
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify release tag and compute make_latest
-        id: guard
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.windows-release.outputs.tag }}
-          VERSION: ${{ needs.windows-release.outputs.version }}
-          PRERELEASE: ${{ needs.windows-release.outputs.prerelease }}
-          GITHUB_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            echo "Tag ${TAG} does not exist; refusing to publish" >&2
-            exit 1
-          fi
-          tag_sha="$(git rev-list -n 1 "refs/tags/${TAG}")"
-          if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
-            echo "Tag ${TAG} points to ${tag_sha}, not current HEAD ${GITHUB_SHA}" >&2
-            exit 1
-          fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists; refusing to overwrite published release" >&2
-            exit 1
-          fi
-          make_latest="false"
-          if [[ "$PRERELEASE" == "false" ]]; then
-            make_latest="$(node -e '
-              const { execFileSync } = require("node:child_process");
-              const parse = v => {
-                const m = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(v.trim());
-                return m ? [+m[1], +m[2], +m[3]] : null;
-              };
-              const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
-              const cur = parse(process.env.VERSION);
-              if (!cur) process.exit(1);
-              const tags = execFileSync("git", ["tag", "-l", "v*"], { encoding: "utf8" }).split(/\r?\n/).filter(Boolean);
-              let isLatest = true;
-              for (const t of tags) {
-                if (t === process.env.TAG) continue;
-                const parsed = parse(t);
-                if (parsed && cmp(parsed, cur) >= 0) { isLatest = false; break; }
-              }
-              console.log(isLatest ? "true" : "false");
-            ')"
-          fi
-          echo "make_latest=${make_latest}" >> "$GITHUB_OUTPUT"
-
-      - name: Download signed release bundle
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dist
           path: release-out
-
-      - name: Separate release notes from assets
-        run: mv release-out/release-notes.md release-notes.md
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          tag_name: ${{ needs.windows-release.outputs.tag }}
-          name: ${{ needs.windows-release.outputs.tag }}
-          prerelease: ${{ needs.windows-release.outputs.prerelease }}
-          make_latest: ${{ steps.guard.outputs.make_latest }}
-          body_path: release-notes.md
-          files: release-out/*
+      - name: Publish verified draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          node scripts/kit/release-publish.mjs --dir release-out \
+            --tag "$TAG" --version "$VERSION" --repo "$GITHUB_REPOSITORY"
