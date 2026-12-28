@@ -59,7 +59,6 @@ jobs:
       CONFIG_PATH: ${{ inputs.config_path }}
       TAG: ${{ inputs.tag }}
       VERSION: ${{ inputs.version }}
-      SIGNER_WORKFLOW: ${{ job.workflow_repository }}/.github/workflows/release-finalize.yml
     steps:
       - name: Check out caller repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -150,6 +149,7 @@ jobs:
         env:
           REQUIRE_SIG: ${{ steps.plan.outputs.require_sig }}
           ANDROID_META_ARTIFACT: ${{ inputs.android_meta_artifact }}
+          SIGNER_WORKFLOW: ${{ job.workflow_repository }}/.github/workflows/release-finalize.yml
         run: |
           set -euo pipefail
           previous="$(git -C repo describe --tags --match 'v*' --exclude "$TAG" --abbrev=0 HEAD 2>/dev/null || true)"
