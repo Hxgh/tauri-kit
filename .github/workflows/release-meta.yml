@@ -1,0 +1,93 @@
+name: Reusable Release Meta
+
+on:
+  workflow_call:
+    inputs:
+      config_path:
+        description: "Path to release.config.json relative to caller repository root"
+        required: false
+        default: "release.config.json"
+        type: string
+      tag:
+        description: "Optional explicit tag from workflow_dispatch"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Whether workflow_dispatch requested publishing a GitHub Release"
+        required: false
+        default: false
+        type: boolean
+    outputs:
+      tag:
+        description: "Resolved release tag"
+        value: ${{ jobs.meta.outputs.tag }}
+      version:
+        description: "Resolved SemVer string without leading v"
+        value: ${{ jobs.meta.outputs.version }}
+      bundle_version:
+        description: "Core SemVer for stable releases, empty for prereleases"
+        value: ${{ jobs.meta.outputs.bundle_version }}
+      repo:
+        description: "Artifact slug from release.config.json"
+        value: ${{ jobs.meta.outputs.repo }}
+      publish_release:
+        description: "Whether to sign, attest, and publish a GitHub Release"
+        value: ${{ jobs.meta.outputs.publish_release }}
+      prerelease:
+        description: "Whether resolved version is a SemVer prerelease"
+        value: ${{ jobs.meta.outputs.prerelease }}
+      make_latest:
+        description: "Whether this release should become GitHub Latest"
+        value: ${{ jobs.meta.outputs.make_latest }}
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.info.outputs.tag }}
+      version: ${{ steps.info.outputs.version }}
+      bundle_version: ${{ steps.info.outputs.bundle_version }}
+      repo: ${{ steps.info.outputs.repo }}
+      publish_release: ${{ steps.info.outputs.publish_release }}
+      prerelease: ${{ steps.info.outputs.prerelease }}
+      make_latest: ${{ steps.info.outputs.make_latest }}
+    steps:
+      - name: Check out caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out tauri-kit release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: _tauri-kit
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - id: info
+        name: Validate version files and resolve metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONFIG_PATH: ${{ inputs.config_path }}
+          INPUT_TAG: ${{ inputs.tag }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          node _tauri-kit/.agents/skills/tauri-kit/assets/release-meta.mjs --config "repo/${CONFIG_PATH}"

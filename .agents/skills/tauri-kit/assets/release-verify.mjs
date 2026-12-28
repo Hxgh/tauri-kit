@@ -38,7 +38,8 @@ export function parseMinisignSig(raw, label = "signature") {
   const alg = bin.toString("latin1", 0, 2);
   const globalSig = decode(global, label);
   const prefix = "trusted comment: ";
-  if (bin.length !== 74 || !["ED", "Ed"].includes(alg) ||
+  // Match Rust minisign-verify streaming verifier: accept only BLAKE2b-512 prehashed ED signatures.
+  if (bin.length !== 74 || alg !== "ED" ||
       !comment.startsWith(prefix) || globalSig.length !== 64)
     throw Error("Invalid Minisign signature: " + label);
   return {
@@ -71,17 +72,14 @@ export async function verifyFileMinisign(filePath, sigRaw, pubkey, expectedFile,
     throw Error("Trusted comment signature verification failed: " + expectedFile);
 
   const sha = createHash("sha256");
-  const prehash = sig.alg === "ED" ? createHash("blake2b512") : null;
-  const chunks = [];
+  const prehash = createHash("blake2b512");
   let size = 0;
   for await (const chunk of createReadStream(filePath)) {
     size += chunk.length;
     sha.update(chunk);
-    if (prehash) prehash.update(chunk);
-    else chunks.push(chunk);
+    prehash.update(chunk);
   }
-  const data = prehash ? prehash.digest() : Buffer.concat(chunks);
-  if (!size || !verify(null, data, pubkey.keyObject, sig.sigBytes))
+  if (!size || !verify(null, prehash.digest(), pubkey.keyObject, sig.sigBytes))
     throw Error("Signature verification failed: " + expectedFile);
   return { sha256: sha.digest("hex"), size };
 }

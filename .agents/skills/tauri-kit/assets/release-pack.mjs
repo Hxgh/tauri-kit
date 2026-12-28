@@ -15,7 +15,8 @@ export function validateConfig(config, version = "0.0.0", tag = "v" + version) {
   if (config.schema_version !== 1 || !token(config.slug) ||
       !["optional", "required"].includes(config.minisign) ||
       !Array.isArray(config.artifacts) || !config.artifacts.length ||
-      !Array.isArray(config.extraAssets ?? []) || parseSemver(tag).version !== version)
+      !Array.isArray(config.extraAssets ?? []) || parseSemver(tag).version !== version ||
+      (config.legacyAndroidInPlatforms !== undefined && typeof config.legacyAndroidInPlatforms !== "boolean"))
     throw Error("Invalid release config or version");
   const specs = new Map();
   function add(spec, extra) {
@@ -29,10 +30,12 @@ export function validateConfig(config, version = "0.0.0", tag = "v" + version) {
       throw Error("Invalid or duplicate release asset: " + name);
     if (/-debug\.apk|android-aarch64-debug/i.test(name) || platformKeys.some(key => /^android-.*-debug$/i.test(key)))
       throw Error("Forbidden debug APK: " + name);
+    const isAndroid = !extra && (/\.apk$/i.test(name) || platformKeys.some(key => key.startsWith("android-")));
+    if (!extra && !isAndroid && config.minisign === "required" && !spec.minisign)
+      throw Error("Desktop artifact cannot disable minisign when minisign=required: " + name);
     // Source archives and license files belong to extraAssets, never the signing plan.
-    const sign = !extra && spec.minisign && !/\.apk$/i.test(name) &&
-      !platformKeys.some(key => key.startsWith("android-"));
-    specs.set(name, { name, platformKeys, flavorGroup, flavor, optional, sign });
+    const sign = !extra && !isAndroid && spec.minisign;
+    specs.set(name, { name, platformKeys, flavorGroup, flavor, optional, sign, isAndroid });
   }
   for (const spec of config.artifacts) add(spec, false);
   for (const extra of config.extraAssets ?? []) add(typeof extra === "string" ? { pattern: extra } : extra, true);
@@ -104,19 +107,25 @@ async function digest(path) {
   return { sha256: sha.digest("hex"), size };
 }
 
-export function releaseNotes({ repo, tag, notes, platforms }) {
-  const links = [...new Set(Object.values(platforms).map(p => p.url))];
+export function releaseNotes({ repo, tag, notes, platforms, android, signerWorkflow }) {
+  const links = [...new Set([
+    ...Object.values(platforms).map(p => p.url),
+    ...Object.values(android ?? {}).map(p => p.url),
+  ])];
+  const attestCmd = signerWorkflow
+    ? `    gh attestation verify FILE --repo ${repo} --signer-workflow ${signerWorkflow}`
+    : `    gh attestation verify FILE --repo ${repo}`;
   return [
     "### Downloads", "",
     ...links.map(url => "- [" + url.split("/").at(-1) + "](" + url + ")"),
     "",
     "macOS：打开 DMG，将应用拖入「应用程序」。-unsigned 为临时签名（ad-hoc），没有 Developer ID 公证。首次打开若被拦截，请先核实来源，再到「系统设置 → 隐私与安全性 → 仍要打开」。",
     "Windows：运行安装程序。没有受信任的代码签名或信誉不足时，SmartScreen 可能提示风险，请先验证文件和来源。",
-    "Android：如提供 APK，请核对应用签名证书指纹；覆盖安装需使用兼容的签名证书。",
+    "Android：如提供 APK，请核对应用签名证书指纹；覆盖安装需使用兼容的签名证书，也支持通过 Obtainium 跟踪 GitHub Releases 更新。",
     "",
     "SHA256SUMS.txt 用于检查文件完整性。更新签名不能替代操作系统的代码签名。可按发布页提供的来源证明或不可变发布记录验证文件：",
     "", "    sha256sum -c SHA256SUMS.txt",
-    "    gh attestation verify FILE --repo " + repo,
+    attestCmd,
     "    gh release verify-asset " + tag + " FILE --repo " + repo,
     "", "## What's Changed", "", notes, "",
   ].join("\n");
@@ -124,7 +133,7 @@ export function releaseNotes({ repo, tag, notes, platforms }) {
 
 export async function packRelease(options) {
   const { config, dir, version, tag, repo, rootDir = process.cwd(), pubkey, androidMeta,
-    notes = "", pubDate = new Date().toISOString(), requireSignatures = false } = options;
+    notes = "", pubDate = new Date().toISOString(), requireSignatures = false, signerWorkflow } = options;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^\d{4}-\d\d-\d\dT/.test(pubDate) || !Number.isFinite(Date.parse(pubDate)))
     throw Error("Invalid repository or publication date");
   const { files, signatures } = inspect(options, true);
@@ -134,9 +143,13 @@ export async function packRelease(options) {
     key = parseMinisignPubkey(pubkey || read(resolve(rootDir, config.pubkeyPath)));
   }
 
-  const platforms = Object.create(null), sums = [];
+  const platforms = Object.create(null);
+  const android = Object.create(null);
+  const sums = [];
   const base = "https://github.com/" + repo + "/releases/";
-  for (const { name, platformKeys, sign } of files) {
+  let hasAndroid = false;
+
+  for (const { name, platformKeys, sign, isAndroid } of files) {
     const path = join(dir, name);
     let result;
     if (key && sign) {
@@ -147,14 +160,30 @@ export async function packRelease(options) {
     } else result = await digest(path);
     sums.push(result.sha256 + "  " + name);
     const entry = { url: base + "download/" + tag + "/" + name, ...result };
-    for (const platform of platformKeys) platforms[platform] = entry;
+    if (isAndroid) {
+      hasAndroid = true;
+      for (const platform of platformKeys) android[platform] = entry;
+    } else {
+      for (const platform of platformKeys) platforms[platform] = entry;
+    }
   }
-  if (androidMeta !== undefined) {
-    if (!platforms["android-aarch64"]) throw Error("Missing Android APK");
-    Object.assign(platforms["android-aarch64"], validateAndroidMeta(androidMeta));
+
+  if (hasAndroid) {
+    if (androidMeta === undefined) throw Error("Missing verified Android metadata for APK artifact");
+    const validated = validateAndroidMeta(androidMeta);
+    for (const [platform, entry] of Object.entries(android)) {
+      Object.assign(entry, validated);
+      if (config.legacyAndroidInPlatforms) platforms[platform] = entry;
+    }
+  } else if (androidMeta !== undefined) {
+    throw Error("Missing Android APK");
   }
-  const manifest = { schema_version: 1, version, tag, pub_date: pubDate,
-    notes, url: base + "tag/" + tag, platforms };
+
+  const manifest = {
+    schema_version: 1, version, tag, pub_date: pubDate,
+    notes, url: base + "tag/" + tag, platforms,
+    ...(hasAndroid ? { android } : {}),
+  };
   const sumPath = join(dir, "SHA256SUMS.txt");
   writeFileSync(sumPath, sums.join("\n") + "\n");
   const saved = read(sumPath).trimEnd().split("\n");
@@ -165,7 +194,9 @@ export async function packRelease(options) {
       throw Error("Checksum mismatch: " + name);
   }
   writeFileSync(join(dir, "latest.json"), JSON.stringify(manifest, null, 2) + "\n");
-  writeFileSync(join(dir, "release-notes.md"), releaseNotes({ repo, tag, notes, platforms }));
+  writeFileSync(join(dir, "release-notes.md"), releaseNotes({
+    repo, tag, notes, platforms, android: hasAndroid ? android : undefined, signerWorkflow,
+  }));
   return manifest;
 }
 
@@ -181,6 +212,7 @@ if (isMain) {
     config: str, dir: str, tag: str, version: str, repo: str, notes: str,
     "plan-sign": flag, pack: flag, "skip-sign": flag, "require-signatures": flag,
     "pubkey-env": str, "notes-file": str, "android-meta": str, "pub-date": str,
+    "signer-workflow": str,
   } });
   if (Boolean(args["plan-sign"]) === Boolean(args.pack) || !args.tag || !args.version ||
       (args["notes-file"] && args.notes !== undefined) || (args.pack && args["skip-sign"]))
@@ -195,6 +227,7 @@ if (isMain) {
       notes: args["notes-file"] ? read(args["notes-file"]).trim() : args.notes,
       androidMeta: args["android-meta"] ? json(args["android-meta"]) : undefined,
       requireSignatures: args["require-signatures"],
+      signerWorkflow: args["signer-workflow"],
     });
   }
 }

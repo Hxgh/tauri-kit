@@ -96,6 +96,20 @@ export async function verifyTag(tag, sha, gitExec) {
   if (!sha || commit.trim() !== sha) throw Error("Tag does not point to GITHUB_SHA: " + tag);
 }
 
+export async function verifyRemoteTag(tag, sha, repo, ghExec) {
+  parseSemver(tag);
+  if (!sha || !/^[a-f0-9]{40}$/i.test(sha) || !/^[\w.-]+\/[\w.-]+$/.test(repo))
+    throw Error("Invalid remote tag check arguments");
+  const ref = JSON.parse(await ghExec(["api", "repos/" + repo + "/git/ref/tags/" + encodeURIComponent(tag)]));
+  let object = ref?.object;
+  for (let hops = 0; hops < 4 && object?.type === "tag"; hops++) {
+    if (!/^[a-f0-9]{40}$/i.test(String(object.sha))) throw Error("Invalid remote tag object: " + tag);
+    object = JSON.parse(await ghExec(["api", "repos/" + repo + "/git/tags/" + object.sha]))?.object;
+  }
+  if (object?.type !== "commit" || String(object.sha).toLowerCase() !== sha.toLowerCase())
+    throw Error("Remote tag does not point to GITHUB_SHA: " + tag);
+}
+
 export async function listReleases(repo, ghExec) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw Error("Invalid repository");
   const pages = JSON.parse(await ghExec(["api", "--paginate", "--slurp", "repos/" + repo + "/releases?per_page=100"]));
@@ -123,12 +137,16 @@ export async function resolveReleaseMeta({
   let make_latest = false;
   if (publish_release) {
     await verifyTag(tag, env.GITHUB_SHA, gitExec);
-    if (!prerelease) {
-      if (!config.versionFiles?.length) throw Error("Missing versionFiles");
-      for (const spec of config.versionFiles) {
-        const source = readVersionFromSource(rootDir, spec);
-        if (source !== core) throw Error("Version mismatch: " + spec.path + " = " + source + ", expected " + core);
+    if (!config.versionFiles?.length) throw Error("Missing versionFiles");
+    for (const spec of config.versionFiles) {
+      const source = readVersionFromSource(rootDir, spec);
+      const ok = prerelease ? (source === version || source === core) : (source === core);
+      if (!ok) {
+        const expected = prerelease ? `${version} or ${core}` : core;
+        throw Error("Version mismatch: " + spec.path + " = " + source + ", expected " + expected);
       }
+    }
+    if (!prerelease) {
       const publishedTags = listPublishedTags ? await listPublishedTags() :
         (await gitExec(["tag", "-l", "v*"])).split(/\r?\n/).filter(t => t && t !== tag);
       make_latest = computeMakeLatest({ version, tag, prerelease, publishedTags });

@@ -7,10 +7,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { EXPECTED_ICO_SIZES, inspectIcoBuffer, validateIcoFile } from "./.agents/skills/tauri-kit/scripts/check-icon.mjs";
-import { computeMakeLatest, readVersionFromSource, resolveReleaseMeta, verifyTag } from "./.agents/skills/tauri-kit/assets/release-meta.mjs";
-import { parseMinisignPubkey, verifyFileMinisign } from "./.agents/skills/tauri-kit/assets/release-verify.mjs";
+import { computeMakeLatest, readVersionFromSource, resolveReleaseMeta, verifyRemoteTag, verifyTag } from "./.agents/skills/tauri-kit/assets/release-meta.mjs";
+import { parseMinisignPubkey, parseMinisignSig, verifyFileMinisign } from "./.agents/skills/tauri-kit/assets/release-verify.mjs";
+import { inspectApk16kBuffer, parseAapt2Badging, parseApksignerCertSha256, assertManifestNotDebuggable, verifyAndroidApk } from "./.agents/skills/tauri-kit/assets/release-android.mjs";
 import { packRelease, planSign, validateConfig } from "./.agents/skills/tauri-kit/assets/release-pack.mjs";
-import { publishRelease } from "./.agents/skills/tauri-kit/assets/release-publish.mjs";
+import { publishRelease, verifyUploadedAssets } from "./.agents/skills/tauri-kit/assets/release-publish.mjs";
 
 function fixture(t) {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "kit test "));
@@ -45,15 +46,16 @@ test("只读、首次接入、无变化、升级、保留本地修改与全部�
   sync(2, "apply", "theme");
   assert(!existsSync(theme));
 
-  const all = sync(0, "check", "layout", "settings", "i18n", "panel", "window", "lifecycle", "shortcuts", "updater", "macos", "windows", "shell", "hotkey", "update");
+  const all = sync(0, "check", "layout", "settings", "i18n", "panel", "window", "lifecycle", "shortcuts", "updater", "macos", "windows", "shell", "hotkey", "update", "update_verify");
   assert.match(all, /add layout\.css/);
   assert.match(all, /add shell\.rs/);
   assert.match(all, /add update\.rs/);
+  assert.match(all, /add update_verify\.rs/);
 });
 
-test("发布模块与独立验签同步：严格检查区分待同步、已同步和冲突", t => {
+test("发布模块与独立验签同步：严格检查区分待同步、缺失依赖、已同步和冲突", t => {
   const { dest, kit, sync } = fixture(t);
-  const files = ["update_verify.rs", "release-meta.mjs", "release-verify.mjs", "release-pack.mjs", "release-publish.mjs"];
+  const files = ["update_verify.rs", "release-meta.mjs", "release-verify.mjs", "release-android.mjs", "release-pack.mjs", "release-publish.mjs"];
   const modules = files.map(file => file.split(".")[0]);
   const strict = code => sync(code, "check", "--tracked", "--require-current");
   const pending = sync(3, "check", ...modules, "--require-current");
@@ -65,6 +67,14 @@ test("发布模块与独立验签同步：严格检查区分待同步、已同�
     assert(current.includes("current " + file));
     assert.deepEqual(readFileSync(join(dest, file)), readFileSync(join(kit, "assets", file)));
   }
+
+  // 缺失传递依赖时 --require-current 必须提示 missing-dep 并返回 3。
+  const depFix = fixture(t);
+  depFix.sync(0, "apply", "window", "lifecycle", "updater", "windows", "update");
+  const missingOut = depFix.sync(3, "check", "--tracked", "--require-current");
+  assert.match(missingOut, /missing-dep update_verify\.rs required-by update\.rs/);
+  depFix.sync(0, "apply", "update_verify");
+  depFix.sync(0, "check", "--tracked", "--require-current");
 
   // 模拟旧记录未登记自动附带的 LICENSE。
   const record = join(dest, ".tauri-kit.json");
@@ -189,7 +199,7 @@ test("Web 端偏好、国际化、快捷键录制与格式化", async t => {
   sync(0, "apply", "settings", "i18n", "panel");
   const { preferences, resolveHeaderStyle } = await import(pathToFileURL(join(dest, "settings.ts")));
   const { translator, interpolate } = await import(pathToFileURL(join(dest, "i18n.ts")));
-  const { keyboardEventToShortcut, formatShortcutParts, formatShortcutReadable, formatBytes, isActionableUpdateState, getUpdatePercent, shouldRecheckUpdate, hardenDesktop, startUpdateLifecycle } = await import(pathToFileURL(join(dest, "panel.ts")));
+  const { keyboardEventToShortcut, formatShortcutParts, formatShortcutReadable, formatBytes, formatVersionTransition, bindDialogBackdropClose, isActionableUpdateState, getUpdatePercent, shouldRecheckUpdate, hardenDesktop, startUpdateLifecycle } = await import(pathToFileURL(join(dest, "panel.ts")));
 
   const p = preferences({ theme: "bad", scale: 999, favorite: 42 }, ["en"]);
   assert.deepEqual(p, { theme: "system", language: "system", scale: 999, favorite: 42 });
@@ -240,6 +250,26 @@ test("Web 端偏好、国际化、快捷键录制与格式化", async t => {
   assert.equal(formatShortcutReadable("Super+K", false), "Win + K");
   assert.equal(formatBytes(1536), "2 KB");
   assert.equal(formatBytes(2.5 * 1024 * 1024), "2.5 MB");
+  assert.equal(formatVersionTransition("0.1.0", "0.2.0"), "v0.1.0 → v0.2.0");
+  assert.equal(formatVersionTransition("v0.2.0", "0.2.0"), "v0.2.0");
+  assert.equal(formatVersionTransition(null, "v1.0.0"), "v1.0.0");
+
+  let closedCount = 0;
+  let allowClose = false;
+  const fakeDialog = Object.assign(new EventTarget(), { close() { closedCount += 1; } });
+  const stopDialog = bindDialogBackdropClose(fakeDialog, () => allowClose);
+  const cancelBlocked = new Event("cancel", { cancelable: true });
+  fakeDialog.dispatchEvent(cancelBlocked);
+  assert.equal(cancelBlocked.defaultPrevented, true);
+  fakeDialog.dispatchEvent(new Event("click"));
+  assert.equal(closedCount, 0);
+  allowClose = true;
+  const cancelAllowed = new Event("cancel", { cancelable: true });
+  fakeDialog.dispatchEvent(cancelAllowed);
+  assert.equal(cancelAllowed.defaultPrevented, false);
+  fakeDialog.dispatchEvent(new Event("click"));
+  assert.equal(closedCount, 1);
+  stopDialog();
 
   assert.equal(isActionableUpdateState({ status: "available" }), true);
   assert.equal(isActionableUpdateState({ status: "error", stage: "check" }), false);
@@ -525,10 +555,14 @@ function releaseFixture(t) {
   return { options, config, path, read, write, signAll, signFile, checkSums, cli };
 }
 
-test("必签桌面：拒绝空包、旧版、未知附件、缺平台、混合 macOS 签名形态及不完整签名", async t => {
+test("必签桌面：拒绝空包、旧版、未知附件、缺平台、绕过必签、混合 macOS 签名形态及不完整签名", async t => {
   const { options, config, path, write, signAll } = releaseFixture(t);
   assert.equal(config.minisign, "required");
   validateConfig(config);
+  assert.throws(() => validateConfig({
+    ...config,
+    artifacts: config.artifacts.map((a, i) => i === 0 ? { ...a, minisign: false } : a),
+  }), /Desktop artifact cannot disable minisign when minisign=required/);
   write(desktop);
   assert.throws(() => planSign({ ...options, skipSign: true }), /Signatures required/);
   await assert.rejects(packRelease({ ...options, pubkey: undefined }), /ENOENT.*update.key.pub/);
@@ -556,8 +590,24 @@ test("必签桌面：拒绝空包、旧版、未知附件、缺平台、混合 m
   assert(!existsSync(path("latest.json")));
 });
 
-test("Minisign：按 Key ID、文件、版本、可信注释和载荷逐项拒绝错误签名", async t => {
+test("Minisign：仅接受 ED 预哈希格式，跨语言验证官方 CLI 样例并拒绝错误签名", async t => {
   const { options, path, write, signAll, signFile } = releaseFixture(t);
+  // 与 update_verify.rs 使用完全一致的官方 Tauri CLI 生成样例，确保 JS 与 Rust 验签 100% 互通。
+  const rustPubkey = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDRBNEEwRjhENzVBMkY3MjUKUldRbDk2SjFqUTlLU3BmRkplNHpqT2VxM094b3Q2WVQ4VS9pRitKK3VTQ09VRzNDNUhSZ2lnbW4K";
+  const rustSig = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRbDk2SjFqUTlLU2w0L3RTcW1oYWZnWnRlV1V6c2xkN1JncGh6eUFGMS85YzRkcVdvMzRwbGFITm05VUxJVzgzUzlwK2U3aTlYT0Iwb3E1QmVRZjRwNmZ4UU10T2g1T3dvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MTk2NTA1CWZpbGU6VGF1cmlLaXRfMC4yLjBfYWFyY2g2NC5hcHAudGFyLmd6CXZlcnNpb246MC4yLjAKTlh5UGlGNkpRSzNMQXZtZHZmdUNJM05LdkxPUlRnZit5bUJ5VnFEYm8yWXVBeGRpWkMrRFljMmY0KzIxbUFRNHlJMnluMWlDQlROZDFMYndvbDlnQ2c9PQo=";
+  const rustAsset = "TauriKit_0.2.0_aarch64.app.tar.gz";
+  const rustPayload = Buffer.alloc(128 * 1024, "T");
+  writeFileSync(path(rustAsset), rustPayload);
+  const cross = await verifyFileMinisign(path(rustAsset), rustSig, parseMinisignPubkey(rustPubkey), rustAsset, "v0.2.0");
+  assert.equal(cross.size, rustPayload.length);
+  assert.equal(cross.sha256, sha256(rustPayload));
+  rmSync(path(rustAsset));
+
+  // 拒绝旧式非预哈希 Ed 签名（与 Rust minisign-verify 流式验签保持严格一致）。
+  const legacyEdPayload = Buffer.concat([Buffer.from("Ed"), Buffer.alloc(8, 1), Buffer.alloc(64, 2)]).toString("base64");
+  const legacyEdSig = Buffer.from(`untrusted comment: sig\n${legacyEdPayload}\ntrusted comment: file:a\tversion:1.0.0\n${Buffer.alloc(64, 3).toString("base64")}\n`).toString("base64");
+  assert.throws(() => parseMinisignSig(legacyEdSig), /Invalid Minisign signature/);
+
   write(desktop);
   signAll(desktop);
   const bytes = readFileSync(path(msi));
@@ -584,7 +634,7 @@ test("必签桌面：四包五键、安装与溯源说明、固定发布时间�
   const { options, read, write, signAll, checkSums } = releaseFixture(t);
   write(desktop);
   signAll(desktop);
-  await packRelease(options);
+  await packRelease({ ...options, signerWorkflow: "Hxgh/tauri-kit/.github/workflows/release-finalize.yml" });
   const manifest = JSON.parse(read("latest.json"));
   assert.equal(manifest.schema_version, 1);
   assert.equal(manifest.version, version);
@@ -602,12 +652,13 @@ test("必签桌面：四包五键、安装与溯源说明、固定发布时间�
   }
   assert.deepEqual(manifest.platforms["windows-x86_64-nsis"], manifest.platforms["windows-x86_64"]);
   const notes = read("release-notes.md");
-  for (const text of ["ad-hoc", "系统设置 → 隐私与安全性 → 仍要打开", "SmartScreen",
-    "gh attestation verify FILE --repo Example/App", "gh release verify-asset v1.2.3 FILE --repo Example/App"])
+  for (const text of ["ad-hoc", "系统设置 → 隐私与安全性 → 仍要打开", "SmartScreen", "Obtainium",
+    "gh attestation verify FILE --repo Example/App --signer-workflow Hxgh/tauri-kit/.github/workflows/release-finalize.yml",
+    "gh release verify-asset v1.2.3 FILE --repo Example/App"])
     assert(notes.includes(text), text);
   const generated = ["SHA256SUMS.txt", "latest.json", "release-notes.md"];
   const before = generated.map(read);
-  await packRelease(options);
+  await packRelease({ ...options, signerWorkflow: "Hxgh/tauri-kit/.github/workflows/release-finalize.yml" });
   assert.deepEqual(generated.map(read), before);
 });
 
@@ -644,7 +695,7 @@ test("可选签名 CLI：显式跳签仅输出摘要，强制验签或半套签�
   await assert.rejects(packRelease(options), /Missing signature/);
 });
 
-test("三端：只签三件桌面包，APK 和合规附件参与摘要，拒绝 debug 产物", async t => {
+test("三端：默认分离桌面 platforms 与顶层 android（兼容官方插件），可选旧键回填并拒绝缺元数据与 debug", async t => {
   const { config, options, write, signAll, read, checkSums } = releaseFixture(t);
   config.slug = "mobile-app";
   config.artifacts = config.artifacts.filter(spec => !spec.pattern.endsWith(".msi"));
@@ -654,15 +705,22 @@ test("三端：只签三件桌面包，APK 和合规附件参与摘要，拒绝 
   const names = [...packages, apk, ...config.extraAssets];
   write(names);
   signAll(packages);
+  // APK 存在但缺失 androidMeta 必须失败（fail-closed）。
+  await assert.rejects(packRelease(options), /Missing verified Android metadata/);
   const androidMeta = { package_name: "org.example.app", version_code: 123, cert_sha256: "ab".repeat(32) };
   await packRelease({ ...options, androidMeta });
   checkSums(names);
-  const { platforms } = JSON.parse(read("latest.json"));
-  assert.equal(Object.keys(platforms).length, 5);
-  assert.deepEqual(platforms["android-aarch64"], {
+  const manifest = JSON.parse(read("latest.json"));
+  assert.equal(Object.keys(manifest.platforms).length, 4);
+  assert(!("android-aarch64" in manifest.platforms), "默认不污染官方桌面 platforms");
+  assert.deepEqual(manifest.android["android-aarch64"], {
     url: "https://github.com/Example/App/releases/download/v1.2.3/" + apk,
     size: apk.length, sha256: sha256(apk), ...androidMeta,
   });
+  // 开启 legacyAndroidInPlatforms 时同时镜像旧平台键兼容已发老客户端。
+  await packRelease({ ...options, config: { ...config, legacyAndroidInPlatforms: true }, androidMeta });
+  const legacyManifest = JSON.parse(read("latest.json"));
+  assert.deepEqual(legacyManifest.platforms["android-aarch64"], legacyManifest.android["android-aarch64"]);
   for (const invalid of [{ version_code: 0 }, { package_name: "bad" }, { cert_sha256: "ab" }])
     await assert.rejects(packRelease({ ...options, androidMeta: { ...androidMeta, ...invalid } }), /Invalid Android metadata/);
   for (const [pattern, key] of [["mobile-debug.apk", "android-aarch64"], ["mobile.apk", "android-aarch64-debug"]])
@@ -670,6 +728,84 @@ test("三端：只签三件桌面包，APK 和合规附件参与摘要，拒绝 
       /Forbidden debug APK/);
   write(["mobile-debug.apk"]);
   await assert.rejects(packRelease({ ...options, androidMeta }), /Unexpected release artifact.*-debug\.apk/);
+});
+
+function buildSyntheticElf64(pAlign) {
+  const buf = Buffer.alloc(128, 0);
+  Buffer.from([0x7f, 0x45, 0x4c, 0x46]).copy(buf, 0);
+  buf[4] = 2; // ELFCLASS64
+  buf[5] = 1; // little-endian
+  buf.writeBigUInt64LE(64n, 32); // e_phoff
+  buf.writeUInt16LE(56, 54); // e_phentsize
+  buf.writeUInt16LE(1, 56); // e_phnum
+  buf.writeUInt32LE(1, 64); // PT_LOAD
+  buf.writeBigUInt64LE(BigInt(pAlign), 64 + 48); // p_align
+  return buf;
+}
+
+function buildSyntheticApk({ soPath = "lib/arm64-v8a/libapp.so", method = 0, align16k = true, elfAlign = 16384 } = {}) {
+  const nameBuf = Buffer.from(soPath, "utf8");
+  const payload = buildSyntheticElf64(elfAlign);
+  const baseHeaderLen = 30 + nameBuf.length;
+  const extraLen = align16k ? (16384 - (baseHeaderLen % 16384)) % 16384 : 4;
+  const local = Buffer.alloc(baseHeaderLen + extraLen, 0);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(method, 8);
+  local.writeUInt32LE(payload.length, 18);
+  local.writeUInt32LE(payload.length, 22);
+  local.writeUInt16LE(nameBuf.length, 26);
+  local.writeUInt16LE(extraLen, 28);
+  nameBuf.copy(local, 30);
+
+  const cdOffset = local.length + payload.length;
+  const cd = Buffer.alloc(46 + nameBuf.length, 0);
+  cd.writeUInt32LE(0x02014b50, 0);
+  cd.writeUInt16LE(method, 10);
+  cd.writeUInt32LE(payload.length, 20);
+  cd.writeUInt32LE(payload.length, 24);
+  cd.writeUInt16LE(nameBuf.length, 28);
+  cd.writeUInt32LE(0, 42);
+  nameBuf.copy(cd, 46);
+
+  const eocd = Buffer.alloc(22, 0);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(cdOffset, 16);
+  return Buffer.concat([local, payload, cd, eocd]);
+}
+
+test("Android APK 实测门禁：校验 16 KB ZIP/ELF 对齐、证书指纹、包名、versionCode 与非 debuggable", t => {
+  const { root } = fixture(t);
+  const okApk = join(root, "app_1.2.3_android-arm64.apk");
+  writeFileSync(okApk, buildSyntheticApk());
+  assert.deepEqual(inspectApk16kBuffer(readFileSync(okApk)).soChecked, ["lib/arm64-v8a/libapp.so"]);
+  assert.throws(() => inspectApk16kBuffer(buildSyntheticApk({ method: 8 })), /uncompressed/);
+  assert.throws(() => inspectApk16kBuffer(buildSyntheticApk({ align16k: false })), /not 16 KB aligned/);
+  assert.throws(() => inspectApk16kBuffer(buildSyntheticApk({ elfAlign: 4096 })), /ELF64 PT_LOAD alignment 4096 < 16384/);
+
+  assert.deepEqual(parseAapt2Badging("package: name='io.hxgh.app' versionCode='42' versionName='1.2.3'\n"), {
+    package_name: "io.hxgh.app", version_code: 42,
+  });
+  assert.throws(() => parseAapt2Badging("package: name='io.hxgh.app' versionCode='42'\napplication-debuggable\n"), /Forbidden debuggable/);
+  assert.throws(() => assertManifestNotDebuggable("A: android:debuggable(0x0101000f)=(type 0x12)0xffffffff"), /Forbidden debuggable/);
+  const cert = "ab".repeat(32);
+  assert.equal(parseApksignerCertSha256(`Signer #1 certificate SHA-256 digest: ${cert.toUpperCase()}\n`), cert);
+
+  const fakeExec = (tool, args) => {
+    if (tool === "zipalign") return "";
+    if (tool === "apksigner") return `Signer #1 certificate SHA-256 digest: ${cert}\n`;
+    if (tool === "aapt2" && args[1] === "badging") return "package: name='io.hxgh.app' versionCode='42' versionName='1.2.3'\n";
+    if (tool === "aapt2" && args[1] === "xmltree") return "E: application (line=10)\n";
+    throw Error("unexpected tool " + tool);
+  };
+  assert.deepEqual(verifyAndroidApk({
+    apkPath: okApk, expectedPackage: "io.hxgh.app", expectedCertSha256: cert,
+    minVersionCode: 40, requireNativeLibs: true, exec: fakeExec,
+  }), { package_name: "io.hxgh.app", version_code: 42, cert_sha256: cert, so_checked: 1 });
+  assert.throws(() => verifyAndroidApk({ apkPath: okApk, expectedCertSha256: "cd".repeat(32), exec: fakeExec }), /certificate mismatch/);
+  assert.throws(() => verifyAndroidApk({ apkPath: okApk, minVersionCode: 43, exec: fakeExec }), /below required minimum/);
 });
 
 test("单平台 macOS：保留旧 DMG 命名及平台键", async t => {
@@ -719,6 +855,34 @@ test("发布元数据：手动默认演练，推送 tag 核对 SHA、Cargo 多�
   assert.equal(pushed.publish_release, true);
   assert.equal(pushed.make_latest, true);
   assert.equal(pushed.version, version);
+
+  // 预发布同样必须核对版本文件一致性（允许 core 或完整预发布版本，拒绝跨版本漂移）。
+  const preGit = args => {
+    assert(args[2].startsWith("refs/tags/v"));
+    return sha + "\n";
+  };
+  const preOk = await resolveReleaseMeta({
+    ...options, gitExec: preGit,
+    env: { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/v1.2.3-rc.1", GITHUB_SHA: sha },
+  });
+  assert.equal(preOk.publish_release, true);
+  assert.equal(preOk.prerelease, true);
+  assert.equal(preOk.make_latest, false);
+  await assert.rejects(resolveReleaseMeta({
+    ...options, gitExec: preGit,
+    env: { GITHUB_EVENT_NAME: "push", GITHUB_REF: "refs/tags/v9.9.9-rc.1", GITHUB_SHA: sha },
+  }), /Version mismatch/);
+
+  // 远端 tag 验证支持轻量与附注 tag，拒绝指向错误 commit。
+  const tagObjSha = "c".repeat(40);
+  await verifyRemoteTag(tag, sha, repo, args => {
+    if (args[1].includes("/git/ref/tags/")) return JSON.stringify({ object: { type: "tag", sha: tagObjSha } });
+    if (args[1].endsWith("/git/tags/" + tagObjSha)) return JSON.stringify({ object: { type: "commit", sha } });
+    throw Error("unexpected " + args.join(" "));
+  });
+  await assert.rejects(verifyRemoteTag(tag, "b".repeat(40), repo, () =>
+    JSON.stringify({ object: { type: "commit", sha } })), /Remote tag does not point to GITHUB_SHA/);
+
   for (const [spec, data] of sources) {
     const path = join(root, spec.path);
     writeFileSync(path, data.replace(version, "1.2.2"));
@@ -734,19 +898,18 @@ test("latest 仅允许严格高于公开稳定版的新稳定版本", () => {
   assert.equal(computeMakeLatest({ version, prerelease: true }), false);
 });
 
-function publishFixture(t, { lookup = 404, releases = [], changeAssets = assets => assets } = {}) {
+function publishFixture(t, { lookup = 404, releases = [], remoteSha = sha, changeAssets = assets => assets } = {}) {
   const { dest: dir } = fixture(t);
   mkdirSync(dir);
   const names = ["SHA256SUMS.txt", exe, "latest.json"];
   for (const name of [...names, "release-notes.md"]) writeFileSync(join(dir, name), name);
   const calls = [];
-  const gitExec = args => {
-    assert.deepEqual(args, ["rev-parse", "--verify", "refs/tags/" + tag + "^{commit}"]);
-    calls.push("verify");
-    return sha;
-  };
   const ghExec = args => {
     const [cmd, action] = args;
+    if (cmd === "api" && action.startsWith("repos/Example/App/git/ref/tags/")) {
+      calls.push("verify-remote-tag");
+      return JSON.stringify({ object: { type: "commit", sha: remoteSha } });
+    }
     calls.push(action);
     if (cmd === "api") {
       if (action === "--include") {
@@ -769,50 +932,62 @@ function publishFixture(t, { lookup = 404, releases = [], changeAssets = assets 
         break;
       case "view":
         assert.deepEqual(args.slice(5), ["--json", "assets"]);
-        return JSON.stringify({ assets: changeAssets(names.map(name => ({ name, state: "uploaded" }))) });
+        return JSON.stringify({ assets: changeAssets(names.map(name => ({
+          name, state: "uploaded", size: Buffer.byteLength(name), digest: "sha256:" + sha256(name),
+        }))) });
       case "edit":
         assert.deepEqual(args.slice(5), ["--draft=false", "--latest=true"]);
         break;
       default: assert.fail(args.join(" "));
     }
   };
-  return { dir, calls, publish: () => publishRelease({ dir, tag, repo, sha, gitExec, ghExec }) };
+  return { dir, calls, publish: () => publishRelease({ dir, tag, repo, sha, ghExec }) };
 }
 
-test("离线发布：404 后建草稿、上传核对、再次验证 tag 后公开", async t => {
+test("离线发布：远端 tag 核对、404 建草稿、上传校验 size+digest、二次核对远端 tag 后公开", async t => {
   const { publish, calls } = publishFixture(t, { releases: [
     { tag_name: "v1.2.2", draft: false, prerelease: false },
     { tag_name: "v2.0.0", draft: true, prerelease: false },
     { tag_name: "v3.0.0", draft: false, prerelease: true },
   ] });
   assert.equal((await publish()).make_latest, true);
-  assert.deepEqual(calls, ["verify", "--include", "--paginate", "create", "upload", "view", "verify", "edit"]);
+  assert.deepEqual(calls, ["verify-remote-tag", "--include", "--paginate", "create", "upload", "view", "verify-remote-tag", "edit"]);
 });
 
-test("离线发布：权限或网络错误、已有正式版或隐藏草稿均不创建 Release", async t => {
+test("离线发布：权限或网络错误、远端 tag 漂移、已有正式版或隐藏草稿均不创建 Release", async t => {
+  const badTag = publishFixture(t, { remoteSha: "d".repeat(40) });
+  await assert.rejects(badTag.publish(), /Remote tag does not point to GITHUB_SHA/);
+  assert.deepEqual(badTag.calls, ["verify-remote-tag"]);
+
   for (const [lookup, error] of [[403, /gh error/], [Error("network not found"), /network not found/], [200, /already exists/]]) {
     const { publish, calls } = publishFixture(t, { lookup });
     await assert.rejects(publish(), error);
-    assert.deepEqual(calls, ["verify", "--include"]);
+    assert.deepEqual(calls, ["verify-remote-tag", "--include"]);
   }
   const { publish, calls } = publishFixture(t, { releases: [{ tag_name: tag, draft: true, prerelease: false }] });
   await assert.rejects(publish(), /draft already exists/);
-  assert.deepEqual(calls, ["verify", "--include", "--paginate"]);
+  assert.deepEqual(calls, ["verify-remote-tag", "--include", "--paginate"]);
 });
 
-test("离线发布：debug APK、上传缺件或状态异常均不公开", async t => {
+test("离线发布：debug APK、上传缺件、状态异常、size 或 digest 篡改均不公开", async t => {
   const debug = publishFixture(t);
   writeFileSync(join(debug.dir, "mobile-debug.apk"), "debug");
   await assert.rejects(debug.publish(), /Invalid release file/);
-  assert.deepEqual(debug.calls, ["verify", "--include", "--paginate"]);
-  for (const changeAssets of [assets => assets.slice(1), assets => {
-    assets[0].state = "starter";
-    return assets;
-  }]) {
+  assert.deepEqual(debug.calls, ["verify-remote-tag", "--include", "--paginate"]);
+  for (const [changeAssets, errRe] of [
+    [assets => assets.slice(1), /Uploaded asset count, state or names mismatch/],
+    [assets => { assets[0].state = "starter"; return assets; }, /Uploaded asset count, state or names mismatch/],
+    [assets => { assets[0].size = 0; return assets; }, /Uploaded asset size mismatch/],
+    [assets => { assets[0].digest = "sha256:" + "0".repeat(64); return assets; }, /Uploaded asset digest mismatch/],
+  ]) {
     const { publish, calls } = publishFixture(t, { changeAssets });
-    await assert.rejects(publish(), /Uploaded asset count, state or names mismatch/);
-    assert.deepEqual(calls, ["verify", "--include", "--paginate", "create", "upload", "view"]);
+    await assert.rejects(publish(), errRe);
+    assert.deepEqual(calls, ["verify-remote-tag", "--include", "--paginate", "create", "upload", "view"]);
   }
+  assert.throws(() => verifyUploadedAssets(
+    new Map([["a.exe", { size: 10, digest: "sha256:" + "a".repeat(64) }]]),
+    [{ name: "a.exe", state: "uploaded", size: 10, digest: null }],
+  ), /digest mismatch/);
 });
 
 test("全部公共 Rust 源码兼容 edition 2021 与 2024 格式解析", () => {
@@ -890,7 +1065,7 @@ test("隐私与本地规则边界：排除本地补充文件且公开源码不�
     "demo/tauri.conf.json",
     "demo/tauri.windows.conf.json",
   ];
-  for (const sub of [".agents/skills/tauri-kit/assets", ".agents/skills/tauri-kit/scripts", ".agents/skills/tauri-kit/templates", "demo/src", "demo/web"]) {
+  for (const sub of [".github/workflows", ".agents/skills/tauri-kit/assets", ".agents/skills/tauri-kit/scripts", ".agents/skills/tauri-kit/templates", "demo/src", "demo/web"]) {
     const dir = join(import.meta.dirname, sub);
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (entry.isFile()) publicFiles.push(join(sub, entry.name));
@@ -919,7 +1094,8 @@ test("示例权限、紧凑顶栏与无拟物化约束", () => {
   assert(css.includes(".kit-icon-btn.ghost"));
   assert(css.includes(":not(.solid)"));
   assert(css.includes("user-select: none"));
-  assert(!/gradient\(|backdrop-filter|inset\s+\d|box-shadow:\s*0\s+[1-9]/i.test(css));
+  assert(!/gradient\(|backdrop-filter|inset\s+\d|box-shadow/i.test(css));
+  assert(css.includes("@keyframes kit-ring-spin") && css.includes(".kit-update-btn.is-installing"));
   assert(!css.includes(':root[data-header="compact"] .kit-bar[data-mac] { padding-left'));
   assert(!css.includes(':root:not([data-header="compact"]) .kit-bar[data-mac] { padding-left'));
 
@@ -964,21 +1140,34 @@ test("示例权限、紧凑顶栏与无拟物化约束", () => {
   assert(ciTpl.includes("pnpm install --frozen-lockfile"));
   assert(ciTpl.includes("Swatinem/rust-cache@") && ciTpl.includes("clippy --locked"));
 
-  assert(ciTpl.includes("--tracked --require-current") && ciTpl.includes("release.config.json") && ciTpl.includes("validateConfig(config)"));
+  assert(ciTpl.includes("--tracked --require-current") && ciTpl.includes("release.config.json") && ciTpl.includes("check-icon.mjs"));
 
   const relTpl = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/templates/release.yml"), "utf8");
-  for (const job of ["meta", "windows-build", "macos-build", "sign-and-package", "attest", "publish"])
+  for (const job of ["meta", "windows-build", "macos-build", "finalize"])
     assert(relTpl.includes("\n  " + job + ":\n"), job);
   for (const token of [
-    "needs: [meta, windows-build, macos-build]", "needs: sign-and-package", "needs: [meta, sign-and-package, attest]",
-    "ubuntu-latest", "environment: release", "actions/attest@", "release-meta.mjs", "release-pack.mjs",
-    "release-publish.mjs", "timeout-minutes: 30", "default: false", "cancel-in-progress: false",
-    "Partial Apple signing secrets", "permissions:\n  contents: read", "persist-credentials: false", "if: always()",
-    "delete-keychain", "TAURI_SIGNING_PRIVATE_KEY", "tauri signer sign --app-version",
+    "release-meta.yml@", "release-finalize.yml@", "needs: [meta, windows-build, macos-build]",
+    "timeout-minutes: 30", "default: false", "cancel-in-progress: false",
+    "permissions:\n  contents: read", "persist-credentials: false",
+    "TAURI_SIGNING_PRIVATE_KEY",
   ]) assert(relTpl.includes(token), token);
-  const [beforePublish, publish] = relTpl.split("\n  publish:\n");
-  assert(!beforePublish.includes("contents: write"));
-  assert(publish.includes("contents: write"));
+  const [beforeFinalize, finalizeBlock] = relTpl.split("\n  finalize:\n");
+  assert(!beforeFinalize.includes("contents: write"));
+  assert(finalizeBlock.includes("contents: write") && finalizeBlock.includes("attestations: write"));
+
+  const metaWf = readFileSync(join(import.meta.dirname, ".github/workflows/release-meta.yml"), "utf8");
+  assert(metaWf.includes("workflow_call:") && metaWf.includes("job.workflow_repository") && metaWf.includes("job.workflow_sha") && metaWf.includes("release-meta.mjs"));
+  const finWf = readFileSync(join(import.meta.dirname, ".github/workflows/release-finalize.yml"), "utf8");
+  for (const job of ["sign-and-package", "attest", "publish"])
+    assert(finWf.includes("\n  " + job + ":\n"), job);
+  for (const token of [
+    "workflow_call:", "job.workflow_repository", "job.workflow_sha", "environment: ${{ inputs.environment }}",
+    "actions/attest@", "release-pack.mjs", "release-publish.mjs", "--signer-workflow",
+    "TAURI_SIGNING_PRIVATE_KEY", "tauri signer sign --app-version", "cancel-in-progress: false",
+  ]) assert(finWf.includes(token), token);
+  const [finBeforePublish, finPublish] = finWf.split("\n  publish:\n");
+  assert(!finBeforePublish.includes("contents: write"));
+  assert(finPublish.includes("contents: write"));
 
   for (const rel of ["demo/icon.svg", "demo/icon-win.svg", "demo/tray-template.svg", "demo/web/mark.svg"]) {
     const svg = readFileSync(join(import.meta.dirname, rel), "utf8");

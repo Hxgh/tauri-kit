@@ -1,0 +1,247 @@
+name: Reusable Release Finalize
+
+on:
+  workflow_call:
+    inputs:
+      config_path:
+        description: "Path to release.config.json relative to caller repository root"
+        required: false
+        default: "release.config.json"
+        type: string
+      tag:
+        description: "Release tag resolved by release-meta"
+        required: true
+        type: string
+      version:
+        description: "Release version resolved by release-meta"
+        required: true
+        type: string
+      artifact_pattern:
+        description: "Workflow artifact glob pattern to collect built release files"
+        required: false
+        default: "release-*"
+        type: string
+      android_meta_artifact:
+        description: "Optional artifact name containing verified android-meta.json"
+        required: false
+        default: ""
+        type: string
+      environment:
+        description: "GitHub Environment holding signing secrets"
+        required: false
+        default: "release"
+        type: string
+      tauri_cli_version:
+        description: "Pinned @tauri-apps/cli version used for Minisign signing"
+        required: false
+        default: "2.13.1"
+        type: string
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        description: "Per-app Minisign private key (required when release.config.json sets minisign=required)"
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        description: "Passphrase for TAURI_SIGNING_PRIVATE_KEY"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  sign-and-package:
+    name: Sign, Verify & Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+    env:
+      CONFIG_PATH: ${{ inputs.config_path }}
+      TAG: ${{ inputs.tag }}
+      VERSION: ${{ inputs.version }}
+      SIGNER_WORKFLOW: ${{ job.workflow_repository }}/.github/workflows/release-finalize.yml
+    steps:
+      - name: Check out caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out tauri-kit release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: _tauri-kit
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Download built release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ inputs.artifact_pattern }}
+          path: incoming
+          merge-multiple: false
+
+      - name: Download verified Android metadata
+        if: inputs.android_meta_artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.android_meta_artifact }}
+          path: android-meta
+
+      - id: plan
+        name: Collect artifacts and plan signatures
+        env:
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          shopt -s dotglob nullglob
+          mkdir dist-release
+          for file in incoming/*/*; do
+            test -f "$file" && test ! -L "$file" && test ! -e "dist-release/${file##*/}" || {
+              echo "Invalid or duplicate artifact: $file" >&2
+              exit 1
+            }
+            mv "$file" dist-release/
+          done
+          mode="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).minisign)' "repo/${CONFIG_PATH}")"
+          skip_flag=()
+          require_sig="true"
+          if [[ "$mode" == "optional" && "$HAS_KEY" != "true" ]]; then
+            skip_flag=(--skip-sign)
+            require_sig="false"
+          fi
+          node _tauri-kit/.agents/skills/tauri-kit/assets/release-pack.mjs \
+            --plan-sign --config "repo/${CONFIG_PATH}" --dir dist-release \
+            --tag "$TAG" --version "$VERSION" "${skip_flag[@]}" > "$RUNNER_TEMP/sign-list"
+          sign_count="$(grep -c '.' "$RUNNER_TEMP/sign-list" || true)"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "sign_count=$sign_count" >> "$GITHUB_OUTPUT"
+          echo "require_sig=$require_sig" >> "$GITHUB_OUTPUT"
+
+      - name: Install Tauri CLI for Minisign signing
+        if: steps.plan.outputs.sign_count != '0'
+        env:
+          TAURI_CLI_VERSION: ${{ inputs.tauri_cli_version }}
+        run: npm install --global "@tauri-apps/cli@${TAURI_CLI_VERSION}"
+
+      - name: Sign desktop installers
+        if: steps.plan.outputs.sign_count != '0'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${TAURI_SIGNING_PRIVATE_KEY:?Missing TAURI_SIGNING_PRIVATE_KEY secret in environment}"
+          cd dist-release
+          while IFS= read -r file; do
+            [[ -n "$file" ]] || continue
+            tauri signer sign --app-version "$VERSION" "$file"
+          done < "$RUNNER_TEMP/sign-list"
+
+      - name: Verify signatures, checksums, and build release manifest
+        env:
+          REQUIRE_SIG: ${{ steps.plan.outputs.require_sig }}
+          ANDROID_META_ARTIFACT: ${{ inputs.android_meta_artifact }}
+        run: |
+          set -euo pipefail
+          previous="$(git -C repo describe --tags --match 'v*' --exclude "$TAG" --abbrev=0 HEAD 2>/dev/null || true)"
+          git -C repo log --no-merges -40 --format='- %s' "${previous:+$previous..}HEAD" > "$RUNNER_TEMP/notes"
+          pack_args=(
+            --pack --config "repo/${CONFIG_PATH}" --dir dist-release
+            --tag "$TAG" --version "$VERSION" --repo "$GITHUB_REPOSITORY"
+            --notes-file "$RUNNER_TEMP/notes"
+            --signer-workflow "$SIGNER_WORKFLOW"
+          )
+          if [[ "$REQUIRE_SIG" == "true" ]]; then
+            pack_args+=(--require-signatures)
+          fi
+          if [[ -n "$ANDROID_META_ARTIFACT" ]]; then
+            pack_args+=(--android-meta android-meta/android-meta.json)
+          fi
+          node _tauri-kit/.agents/skills/tauri-kit/assets/release-pack.mjs "${pack_args[@]}"
+          cd dist-release
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist-release/*
+          if-no-files-found: error
+
+  attest:
+    name: Generate Artifact Attestations
+    needs: sign-and-package
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: release-out
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release-out/*
+            !release-out/release-notes.md
+
+  publish:
+    name: Publish Verified Draft Release
+    needs: [sign-and-package, attest]
+    if: >-
+      !cancelled() && needs.sign-and-package.result == 'success' &&
+      (needs.attest.result == 'success' ||
+       (github.event.repository.visibility != 'public' && needs.attest.result == 'skipped'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: "release-publish"
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Check out tauri-kit release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: _tauri-kit
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: release-out
+
+      - name: Publish verified draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          node _tauri-kit/.agents/skills/tauri-kit/assets/release-publish.mjs \
+            --dir release-out --tag "$TAG" --version "$VERSION" --repo "$GITHUB_REPOSITORY"

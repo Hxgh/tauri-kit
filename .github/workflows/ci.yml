@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: "ci-${{ github.ref }}"
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Kit Unit Tests & Formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Install Rust
+        run: rustup toolchain install 1.90.0 --profile minimal --component rustfmt && rustup default 1.90.0
+
+      - name: Run kit tests
+        run: node --test
+
+      - name: Validate workflow YAML
+        run: |
+          ruby -ryaml -e '
+            Dir.glob("{.github/workflows,.agents/skills/tauri-kit/templates}/*.yml").sort.each do |f|
+              YAML.safe_load(File.read(f), aliases: true)
+              puts "OK #{f}"
+            end
+          '

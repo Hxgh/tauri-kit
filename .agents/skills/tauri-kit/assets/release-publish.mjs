@@ -1,10 +1,11 @@
-import { lstatSync, readdirSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { createReadStream, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { command, computeMakeLatest, listReleases, parseSemver, verifyTag } from "./release-meta.mjs";
+import { command, computeMakeLatest, listReleases, parseSemver, verifyRemoteTag } from "./release-meta.mjs";
 
-function assetNames(dir) {
+async function collectAssets(dir) {
   const files = readdirSync(dir).sort();
   for (const name of files) {
     const stat = lstatSync(resolve(dir, name));
@@ -13,24 +14,48 @@ function assetNames(dir) {
   }
   for (const required of ["release-notes.md", "SHA256SUMS.txt", "latest.json"])
     if (!files.includes(required)) throw Error("Missing " + required);
-  return files.filter(name => name !== "release-notes.md");
+  const uploadNames = files.filter(name => name !== "release-notes.md");
+  const expected = new Map();
+  for (const name of uploadNames) {
+    const sha = createHash("sha256");
+    let size = 0;
+    for await (const chunk of createReadStream(resolve(dir, name))) {
+      sha.update(chunk);
+      size += chunk.length;
+    }
+    expected.set(name, { size, digest: "sha256:" + sha.digest("hex") });
+  }
+  return { names: uploadNames, expected };
 }
 
 export function verifyUploadedAssets(expected, uploaded) {
-  const actual = uploaded.map(asset => asset.name).sort();
-  if (uploaded.some(asset => asset.state !== "uploaded") ||
-      JSON.stringify(actual) !== JSON.stringify([...expected].sort()))
+  const expectedMap = expected instanceof Map
+    ? expected
+    : new Map(expected.map(item => typeof item === "string" ? [item, null] : [item.name, item]));
+  const expectedNames = [...expectedMap.keys()].sort();
+  const actualNames = uploaded.map(asset => asset.name).sort();
+  if (JSON.stringify(actualNames) !== JSON.stringify(expectedNames))
     throw Error("Uploaded asset count, state or names mismatch");
+  for (const asset of uploaded) {
+    if (asset.state !== "uploaded")
+      throw Error("Uploaded asset count, state or names mismatch");
+    const want = expectedMap.get(asset.name);
+    if (!want) continue;
+    if (asset.size !== want.size)
+      throw Error(`Uploaded asset size mismatch for ${asset.name}: expected ${want.size}, got ${asset.size}`);
+    if (String(asset.digest ?? "").toLowerCase() !== want.digest.toLowerCase())
+      throw Error(`Uploaded asset digest mismatch for ${asset.name}: expected ${want.digest}, got ${asset.digest}`);
+  }
 }
 
 export async function publishRelease({
   tag, version = parseSemver(tag).version, repo = process.env.GITHUB_REPOSITORY,
-  sha = process.env.GITHUB_SHA, dir, ghExec = command("gh"), gitExec = command("git"),
+  sha = process.env.GITHUB_SHA, dir, ghExec = command("gh"),
 }) {
   const parsed = parseSemver(tag);
   if (parsed.version !== version || !/^[\w.-]+\/[\w.-]+$/.test(repo))
     throw Error("Invalid release repository or version");
-  await verifyTag(tag, sha, gitExec);
+  await verifyRemoteTag(tag, sha, repo, ghExec);
   const endpoint = "repos/" + repo + "/releases";
   // Only trust an HTTP status line from gh api --include, never generic "not found" text.
   let missing = false;
@@ -48,14 +73,14 @@ export async function publishRelease({
   if (releases.some(r => r.tag_name === tag)) throw Error("Release or draft already exists: " + tag);
   const publishedTags = releases.filter(r => !r.draft && !r.prerelease).map(r => r.tag_name);
   const make_latest = computeMakeLatest({ version, tag, prerelease: parsed.prerelease, publishedTags });
-  const names = assetNames(dir);
+  const { names, expected } = await collectAssets(dir);
   const release = (action, ...args) => ghExec(["release", action, tag, "--repo", repo, ...args]);
   await release("create", "--draft", "--verify-tag", "--title", tag,
     "--notes-file", resolve(dir, "release-notes.md"), "--prerelease=" + parsed.prerelease);
   await release("upload", ...names.map(name => resolve(dir, name)));
   const { assets } = JSON.parse(await release("view", "--json", "assets"));
-  verifyUploadedAssets(names, assets);
-  await verifyTag(tag, sha, gitExec);
+  verifyUploadedAssets(expected, assets);
+  await verifyRemoteTag(tag, sha, repo, ghExec);
   await release("edit", "--draft=false", "--latest=" + make_latest);
   return { tag, make_latest, assets: names };
 }

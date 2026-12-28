@@ -8,6 +8,8 @@ import {
   hardenDesktop,
   formatBytes,
   formatShortDate,
+  formatVersionTransition,
+  bindDialogBackdropClose,
   renderReleaseNotes,
   isActionableUpdateState,
   getUpdatePercent,
@@ -91,6 +93,8 @@ const messages = {
     pausedHead: "下载已暂停",
     readyHead: "更新已就绪",
     installingHead: "正在安装更新…",
+    restartHead: "需要重启完成更新",
+    restartNotice: "更新包已安装完成，请重新启动应用以切换到新版本。",
     errorHead: "更新遇到问题",
     lastCheckedNever: "尚未检查更新",
     availableAction: "立即更新",
@@ -176,6 +180,8 @@ const messages = {
     pausedHead: "Download paused",
     readyHead: "Ready to install",
     installingHead: "Installing update…",
+    restartHead: "Restart required",
+    restartNotice: "The update has been installed. Restart the app to finish switching to the new version.",
     errorHead: "Update error",
     lastCheckedNever: "Never checked",
     availableAction: "Update Now",
@@ -353,7 +359,7 @@ function renderUpdateState() {
   const dot = el("updateDot");
 
   btn.hidden = !isActionableUpdateState(u);
-  btn.classList.remove("is-ready", "is-error", "is-paused");
+  btn.classList.remove("is-ready", "is-error", "is-paused", "is-indeterminate", "is-installing");
   ringSvg.hidden = true;
   dot.hidden = true;
 
@@ -377,12 +383,13 @@ function renderUpdateState() {
     dot.hidden = false;
   } else if (u.status === "downloading") {
     const pct = getUpdatePercent(u);
+    ringSvg.hidden = false;
     if (pct !== null) {
-      ringSvg.hidden = false;
       ringFill.style.strokeDashoffset = String(RING_CIRC * (1 - pct / 100));
       badgeText = `${pct}%`;
     } else {
-      dot.hidden = false;
+      btn.classList.add("is-indeterminate");
+      ringFill.style.strokeDashoffset = "";
       badgeText = formatBytes(u.downloaded) || "…";
     }
     headline = t("downloadingHead");
@@ -407,8 +414,17 @@ function renderUpdateState() {
     badgeText = `v${u.version}`;
     headline = t("readyHead");
     lastText = formatBytes(u.size);
-  } else if (u.status === "installing" || u.status === "restart_required") {
+  } else if (u.status === "installing") {
+    btn.classList.add("is-installing");
+    ringSvg.hidden = false;
+    ringFill.style.strokeDashoffset = "";
     headline = t("installingHead");
+    lastText = u.version ? `v${u.version}` : "";
+  } else if (u.status === "restart_required") {
+    btn.classList.add("is-ready");
+    ringSvg.hidden = false;
+    ringFill.style.strokeDashoffset = "0";
+    headline = t("restartHead");
     lastText = u.version ? `v${u.version}` : "";
   } else if (u.status === "error") {
     btn.classList.add("is-error");
@@ -423,9 +439,13 @@ function renderUpdateState() {
   el("updateBadge").textContent = badgeText;
   el("updateHeadline").textContent = headline;
   el("last").textContent = lastText === headline ? "" : lastText;
-  el("panelUpdateSub").textContent = currentVersion ? `${currentVersion} · ${lastText}` : lastText;
+  const subEl = el("panelUpdateSub");
+  subEl.textContent = currentVersion ? `${currentVersion} · ${lastText}` : lastText;
+  subEl.style.color = u.status === "error" ? "var(--kit-bad)" : "";
   el("check").disabled = u.status === "checking" || u.status === "installing";
-  el("panelCheckUpdate").disabled = u.status === "checking" || u.status === "installing";
+  const panelBtn = el("panelCheckUpdate");
+  panelBtn.disabled = u.status === "checking" || u.status === "installing";
+  panelBtn.textContent = isActionableUpdateState(u) ? t("viewUpdate") : t("check");
 
   if (el("updateModal").open) {
     renderUpdateModal();
@@ -441,6 +461,10 @@ function renderUpdateModal() {
   const actionsEl = el("updateModalActions");
   const linkBtn = el("updateReleaseLink");
   linkBtn.onclick = () => void invoke("open_url", { url: u.release_url || RELEASES_URL });
+  const closeX = el("updateCloseX");
+  closeX.disabled = u.status === "installing";
+  closeX.hidden = u.status === "installing";
+  const versionLabel = v => formatVersionTransition(backend?.current_version, v);
 
   if (u.status === "downloading" && bodyEl.dataset.mode === "downloading") {
     const pct = getUpdatePercent(u);
@@ -507,7 +531,7 @@ function renderUpdateModal() {
 
   if (u.status === "available") {
     titleEl.textContent = t("availableHead");
-    badgeEl.textContent = `v${u.version}`;
+    badgeEl.textContent = versionLabel(u.version);
     badgeEl.hidden = false;
     metaEl.textContent = [formatShortDate(u.pub_date), formatBytes(u.total)].filter(Boolean).join(" · ");
     const notes = document.createElement("div");
@@ -524,7 +548,7 @@ function renderUpdateModal() {
   if (u.status === "downloading" || u.status === "paused") {
     const isPaused = u.status === "paused";
     titleEl.textContent = isPaused ? t("pausedHead") : t("downloadingHead");
-    badgeEl.textContent = `v${u.version}`;
+    badgeEl.textContent = versionLabel(u.version);
     badgeEl.hidden = false;
     const pct = getUpdatePercent(u);
     const box = document.createElement("div");
@@ -558,7 +582,7 @@ function renderUpdateModal() {
 
   if (u.status === "ready") {
     titleEl.textContent = t("readyHead");
-    badgeEl.textContent = `v${u.version}`;
+    badgeEl.textContent = versionLabel(u.version);
     badgeEl.hidden = false;
     metaEl.textContent = [formatShortDate(u.pub_date), formatBytes(u.size)].filter(Boolean).join(" · ");
     const warn = document.createElement("div");
@@ -576,9 +600,9 @@ function renderUpdateModal() {
     return;
   }
 
-  if (u.status === "installing" || u.status === "restart_required") {
+  if (u.status === "installing") {
     titleEl.textContent = t("installingHead");
-    badgeEl.textContent = `v${u.version}`;
+    badgeEl.textContent = versionLabel(u.version);
     badgeEl.hidden = false;
     const box = document.createElement("div");
     box.className = "kit-progress-box";
@@ -589,6 +613,19 @@ function renderUpdateModal() {
     track.append(fill);
     box.append(track);
     bodyEl.append(box);
+    return;
+  }
+
+  if (u.status === "restart_required") {
+    titleEl.textContent = t("restartHead");
+    badgeEl.textContent = versionLabel(u.version);
+    badgeEl.hidden = false;
+    const notice = document.createElement("div");
+    notice.className = "kit-notice";
+    notice.dataset.tone = "warn";
+    notice.textContent = u.message || t("restartNotice");
+    bodyEl.append(notice);
+    actionsEl.append(makeBtn(t("close"), "primary", () => el("updateModal").close()));
     return;
   }
 
@@ -772,31 +809,33 @@ el("panel").addEventListener("cancel", e => {
     stopRecording(true);
   }
 });
+const stopPanelBackdrop = bindDialogBackdropClose(el("panel"), () => !recording);
+const stopUpdateBackdrop = bindDialogBackdropClose(el("updateModal"), () => backend?.update?.status !== "installing");
 el("panel").addEventListener("close", () => {
   stopRecording(true);
   el("open").focus();
 });
 
 // Wire updates
+const openUpdateModalOrCheck = () => {
+  const u = backend?.update;
+  if (!u || u.status === "idle") void triggerCheckUpdate(true);
+  else {
+    if (!el("updateModal").open) el("updateModal").showModal();
+    renderUpdateModal();
+  }
+};
 el("check").onclick = () => void triggerCheckUpdate(true);
-el("openUpdateFromCard").onclick = () => {
+el("openUpdateFromCard").onclick = openUpdateModalOrCheck;
+el("updateTrigger").onclick = openUpdateModalOrCheck;
+el("panelCheckUpdate").onclick = () => {
   const u = backend?.update;
-  if (!u || u.status === "idle") void triggerCheckUpdate(true);
-  else {
-    el("updateModal").showModal();
-    renderUpdateModal();
-  }
+  if (isActionableUpdateState(u)) openUpdateModalOrCheck();
+  else void triggerCheckUpdate(true);
 };
-el("updateTrigger").onclick = () => {
-  const u = backend?.update;
-  if (!u || u.status === "idle") void triggerCheckUpdate(true);
-  else {
-    el("updateModal").showModal();
-    renderUpdateModal();
-  }
+el("updateCloseX").onclick = () => {
+  if (backend?.update?.status !== "installing") el("updateModal").close();
 };
-el("panelCheckUpdate").onclick = () => void triggerCheckUpdate(true);
-el("updateCloseX").onclick = () => el("updateModal").close();
 el("openReleasesBtn").onclick = () => void invoke("open_url", { url: RELEASES_URL });
 
 // Wire window & lifecycle & shortcuts
@@ -924,6 +963,8 @@ const stopUpdateLifecycle = startUpdateLifecycle({
 window.addEventListener("pagehide", () => {
   stopRecording(true);
   stopSections();
+  stopPanelBackdrop();
+  stopUpdateBackdrop();
   stopUpdateLifecycle();
   stopSystemTheme();
 }, { once: true });

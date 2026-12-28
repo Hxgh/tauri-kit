@@ -1,4 +1,5 @@
-# Tauri Kit Release template (copy to .github/workflows/release.yml and adapt app name/paths)
+# Tauri Kit Release caller template (B+C hybrid: reusable meta + finalize pinned by full commit SHA)
+# Copy to .github/workflows/release.yml, pin the reusable workflow SHAs, and adapt native build jobs.
 name: Release
 
 on:
@@ -26,47 +27,19 @@ permissions:
 
 jobs:
   meta:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions: { contents: read }
-    outputs:
-      tag: ${{ steps.info.outputs.tag }}
-      version: ${{ steps.info.outputs.version }}
-      repo: ${{ steps.info.outputs.repo }}
-      publish_release: ${{ steps.info.outputs.publish_release }}
-      prerelease: ${{ steps.info.outputs.prerelease }}
-      make_latest: ${{ steps.info.outputs.make_latest }}
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: "24"
-          package-manager-cache: false
-      # Adapt the host privacy gate for both workspace and exported source:
-      # - run: |
-      #     node scripts/check-public.mjs
-      #     archive="$(mktemp -d)"
-      #     trap 'rm -rf "$archive"' EXIT
-      #     git archive HEAD | tar -x -C "$archive"
-      #     node scripts/check-public.mjs --tree "$archive"
-      - id: info
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INPUT_TAG: ${{ inputs.tag }}
-          PUBLISH_RELEASE: ${{ inputs.publish_release }}
-        run: node scripts/kit/release-meta.mjs --config release.config.json
+    uses: Hxgh/tauri-kit/.github/workflows/release-meta.yml@0000000000000000000000000000000000000000 # pin full SHA
+    with:
+      config_path: "release.config.json"
+      tag: ${{ inputs.tag }}
+      publish_release: ${{ inputs.publish_release }}
 
   windows-build:
+    name: Windows 10/11 (x64)
     needs: meta
     runs-on: windows-latest
     timeout-minutes: 30
-    permissions: { contents: read }
+    permissions:
+      contents: read
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -121,11 +94,12 @@ jobs:
           if-no-files-found: error
 
   macos-build:
-    permissions: { contents: read }
     name: macOS 15+ (Apple Silicon)
     needs: meta
     runs-on: macos-15
     timeout-minutes: 30
+    permissions:
+      contents: read
     env:
       NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
     steps:
@@ -155,64 +129,15 @@ jobs:
         with:
           workspaces: src-tauri -> target
 
-      - name: Build macOS app & DMG
+      - name: Build ad-hoc signed macOS app & DMG
         env:
           REPO: ${{ needs.meta.outputs.repo }}
           VERSION: ${{ needs.meta.outputs.version }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_SIGN_ID: ${{ secrets.APPLE_SIGN_ID }}
-          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
-          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           set -euo pipefail
-          # Enforce strict all-or-nothing Apple signing & notarization credentials so partial
-          # secret configuration never silently degrades a Developer ID release to ad-hoc.
-          sign_count=0
-          [[ -n "$APPLE_SIGN_ID" ]] && sign_count=$((sign_count + 1))
-          [[ -n "$APPLE_CERT_P12_BASE64" ]] && sign_count=$((sign_count + 1))
-          [[ -n "$APPLE_CERT_PASSWORD" ]] && sign_count=$((sign_count + 1))
-          if [[ "$sign_count" -ne 0 && "$sign_count" -ne 3 ]]; then
-            echo "Partial Apple signing secrets configured (${sign_count}/3); provide all of APPLE_SIGN_ID, APPLE_CERT_P12_BASE64, APPLE_CERT_PASSWORD or none" >&2
-            exit 1
-          fi
-          notary_count=0
-          [[ -n "$APPLE_ID" ]] && notary_count=$((notary_count + 1))
-          [[ -n "$APPLE_APP_PASSWORD" ]] && notary_count=$((notary_count + 1))
-          [[ -n "$APPLE_TEAM_ID" ]] && notary_count=$((notary_count + 1))
-          if [[ "$notary_count" -ne 0 && "$notary_count" -ne 3 ]]; then
-            echo "Partial Apple notarization secrets configured (${notary_count}/3); provide all of APPLE_ID, APPLE_APP_PASSWORD, APPLE_TEAM_ID or none" >&2
-            exit 1
-          fi
-          if [[ "$notary_count" -eq 3 && "$sign_count" -ne 3 ]]; then
-            echo "Apple notarization secrets require Apple signing secrets" >&2
-            exit 1
-          fi
-
-          # Default path builds ad-hoc signed (-unsigned) bundles verified by Minisign in sign-and-package.
-          # Apple Developer ID signing remains optional when all signing secrets are configured.
-          if [[ "$sign_count" -eq 3 ]]; then
-            keychain="$RUNNER_TEMP/signing.keychain-db"
-            kc_pass="$(openssl rand -base64 24)"
-            p12="$RUNNER_TEMP/cert.p12"
-            printf '%s' "$APPLE_CERT_P12_BASE64" | base64 --decode > "$p12"
-            security create-keychain -p "$kc_pass" "$keychain"
-            security set-keychain-settings -lut 21600 "$keychain"
-            security unlock-keychain -p "$kc_pass" "$keychain"
-            security import "$p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$keychain"
-            security list-keychains -d user -s "$keychain" login.keychain-db
-            bash scripts/build-macos.sh --skip-install --dmg --out-dir dist-release --repo "$REPO" --version "$VERSION"
-          else
-            bash scripts/build-macos.sh --unsigned --skip-install --dmg --out-dir dist-release --repo "$REPO" --version "$VERSION"
-          fi
-
-      - name: Cleanup temporary keychain
-        if: always()
-        run: |
-          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/cert.p12"
+          # Zero-cost default: inside-out ad-hoc signed (-unsigned) bundle, later authenticated by Minisign.
+          # Hosts with optional Apple Developer ID credentials must enforce strict 3/3 signing & 3/3 notarization all-or-nothing checks.
+          bash scripts/build-macos.sh --unsigned --skip-install --dmg --out-dir dist-release --repo "$REPO" --version "$VERSION"
 
       - name: Upload macOS release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -221,129 +146,24 @@ jobs:
           path: dist-release/*
           if-no-files-found: error
 
-  # Optional android-build (needs: meta, contents: read): require all ANDROID_KEYSTORE_*
-  # credentials or none. Never upload a debug APK to a public Release.
-  # Check 16KB ELF alignment for every native library, zipalign -P 16 -f 4
-  # before signing, then apksigner verify --verbose --print-certs.
-  # Add the job to needs below, upload release-android and pass --android-meta separately.
+  # Optional android-build (needs: meta, contents: read):
+  # - Enforce strict all-or-nothing ANDROID_KEYSTORE_* credentials; NEVER publish debug APKs (even on prereleases).
+  # - Run zipalign -P 16 -f 4 -> apksigner sign -> release-android.mjs --apk ... --expected-package ... --expected-cert-sha256 ... --out android-meta.json.
+  # - Upload APK under name: release-android and android-meta.json under name: android-meta, then pass android_meta_artifact: android-meta below.
 
-  sign-and-package:
+  finalize:
+    name: Sign, Attest & Publish
     needs: [meta, windows-build, macos-build]
     if: needs.meta.outputs.publish_release == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    environment: release
-    permissions: { contents: read }
-    env:
-      TAG: ${{ needs.meta.outputs.tag }}
-      VERSION: ${{ needs.meta.outputs.version }}
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: "24"
-          package-manager-cache: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: release-*
-          path: incoming
-          merge-multiple: false
-      - name: Collect without overwriting and plan signatures
-        run: |
-          set -euo pipefail
-          shopt -s dotglob nullglob
-          mkdir dist-release
-          for file in incoming/*/*; do
-            test -f "$file" && test ! -L "$file" && test ! -e "dist-release/${file##*/}" || exit 1
-            mv "$file" dist-release/
-          done
-          node scripts/kit/release-pack.mjs --plan-sign --config release.config.json \
-            --dir dist-release --tag "$TAG" --version "$VERSION" > "$RUNNER_TEMP/sign-list"
-      - run: npm install --global @tauri-apps/cli@2.13.1
-      - name: Sign desktop installers
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          # For hosts with minisign: "optional" that intentionally skip signing, pass --skip-sign above and omit this step.
-          : "${TAURI_SIGNING_PRIVATE_KEY:?Missing signing key}"
-          cd dist-release
-          while IFS= read -r file; do
-            [[ -n "$file" ]] || continue
-            tauri signer sign --app-version "$VERSION" "$file"
-          done < "$RUNNER_TEMP/sign-list"
-      - name: Verify signatures and package
-        run: |
-          set -euo pipefail
-          previous="$(git describe --tags --match 'v*' --exclude "$TAG" --abbrev=0 HEAD 2>/dev/null || true)"
-          git log --no-merges -40 --format='- %s' "${previous:+$previous..}HEAD" > "$RUNNER_TEMP/notes"
-          node scripts/kit/release-pack.mjs --pack --config release.config.json \
-            --dir dist-release --tag "$TAG" --version "$VERSION" --repo "$GITHUB_REPOSITORY" \
-            --notes-file "$RUNNER_TEMP/notes" --require-signatures
-          cd dist-release
-          sha256sum -c SHA256SUMS.txt
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-dist
-          path: dist-release/*
-          if-no-files-found: error
-
-  attest:
-    needs: sign-and-package
-    if: github.event.repository.visibility == 'public'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions: { contents: read, id-token: write, attestations: write }
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-dist
-          path: release-out
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: |
-            release-out/*
-            !release-out/release-notes.md
-
-  publish:
-    needs: [meta, sign-and-package, attest]
-    if: >-
-      !cancelled() && needs.meta.outputs.publish_release == 'true' &&
-      needs.sign-and-package.result == 'success' &&
-      (needs.attest.result == 'success' ||
-       (github.event.repository.visibility != 'public' && needs.attest.result == 'skipped'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    concurrency: { group: "release-publish", cancel-in-progress: false }
-    permissions: { contents: write }
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: "24"
-          package-manager-cache: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: release-dist
-          path: release-out
-      - name: Publish verified draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.meta.outputs.tag }}
-          VERSION: ${{ needs.meta.outputs.version }}
-        run: |
-          node scripts/kit/release-publish.mjs --dir release-out \
-            --tag "$TAG" --version "$VERSION" --repo "$GITHUB_REPOSITORY"
+    uses: Hxgh/tauri-kit/.github/workflows/release-finalize.yml@0000000000000000000000000000000000000000 # pin full SHA
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    with:
+      config_path: "release.config.json"
+      tag: ${{ needs.meta.outputs.tag }}
+      version: ${{ needs.meta.outputs.version }}
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}

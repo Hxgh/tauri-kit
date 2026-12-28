@@ -49,14 +49,17 @@ jobs:
       #     git archive HEAD | tar -x -C "$archive_dir"
       #     node scripts/check-public.mjs --tree "$archive_dir"
 
-      # If a pinned kit checkout is available, also check its sync records:
-      # - run: node "$KIT_DIR/scripts/sync.mjs" check "$PWD/scripts/kit" --tracked --require-current
+      # If syncing scripts locally or pinning a kit checkout, verify kit records and icons:
+      # - run: node "$KIT_DIR/scripts/sync.mjs" check "$PWD/src-tauri/src/kit" --tracked --require-current
+      # - run: node "$KIT_DIR/scripts/check-icon.mjs" src-tauri/icons/icon.ico
       - name: Validate release.config.json
         run: |
           node --input-type=module -e '
-            import { validateConfig } from "./scripts/kit/release-pack.mjs";
-            import config from "./release.config.json" with { type: "json" };
-            validateConfig(config);
+            import { readFileSync } from "node:fs";
+            const cfg = JSON.parse(readFileSync("release.config.json", "utf8"));
+            if (cfg.schema_version !== 1 || !cfg.slug || !Array.isArray(cfg.artifacts) || !cfg.artifacts.length) {
+              throw new Error("Invalid release.config.json");
+            }
           '
 
       - name: Check TypeScript

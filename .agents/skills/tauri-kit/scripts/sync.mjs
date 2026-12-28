@@ -10,8 +10,15 @@ const files = [
   "window.rs", "lifecycle.rs", "shortcuts.rs", "updater.rs",
   "macos.rs", "windows.rs", "shell.rs", "hotkey.rs", "update.rs",
   "update_verify.rs", "release-meta.mjs", "release-verify.mjs",
-  "release-pack.mjs", "release-publish.mjs", "LICENSE",
+  "release-android.mjs", "release-pack.mjs", "release-publish.mjs", "LICENSE",
 ];
+const deps = {
+  shell: ["window", "lifecycle", "macos", "windows"],
+  hotkey: ["shortcuts", "macos"],
+  update: ["updater", "update_verify", "lifecycle", "windows"],
+  "release-pack": ["release-meta", "release-verify"],
+  "release-publish": ["release-meta"],
+};
 const hash = data => createHash("sha256").update(data).digest("hex");
 const stat = path => lstatSync(path, { throwIfNoEntry: false });
 function read(path) {
@@ -46,6 +53,7 @@ function sync() {
   const changes = [];
   let conflict = false;
   let pending = false;
+  const active = new Set([...Object.keys(saved).map(f => f.split(".")[0]), ...selected, "LICENSE"]);
   for (const name of new Set([...selected, "LICENSE"])) {
     const file = files.find(f => f.split(".")[0] === name);
     if (!file) throw Error("未知模块 " + name);
@@ -64,6 +72,16 @@ function sync() {
     if (action !== "current") pending = true;
     if (action === "add" || action === "update") changes.push({path, source});
     saved[file] = next;
+  }
+  for (const name of new Set(selected)) {
+    for (const dep of deps[name] ?? []) {
+      if (!active.has(dep)) {
+        const depFile = files.find(f => f.split(".")[0] === dep);
+        const ownerFile = files.find(f => f.split(".")[0] === name);
+        console.log("missing-dep", depFile, "required-by", ownerFile);
+        pending = true;
+      }
+    }
   }
   if (conflict) return 2;
   if (requireCurrent && pending) return 3;
