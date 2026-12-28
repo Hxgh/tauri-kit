@@ -1132,6 +1132,7 @@ test("示例权限、紧凑顶栏与无拟物化约束", () => {
   const perms = conf.app.security.capabilities.flatMap(c => c.permissions);
   assert(perms.includes("core:window:allow-start-dragging"));
   assert(perms.includes("core:window:allow-is-fullscreen"));
+  assert(perms.includes("core:window:allow-set-theme"));
 
   const themeCss = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/theme.css"), "utf8");
   assert(themeCss.includes("--kit-tb-size: 28px") && themeCss.includes("--kit-title-height: 40px"));

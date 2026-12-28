@@ -746,6 +746,7 @@ function setTheme(theme) {
   prefs.theme = theme;
   localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
   applyTheme(prefs.theme);
+  void appWin.setTheme(prefs.theme === "system" ? null : prefs.theme).catch(() => {});
   syncTitleAndLang(false);
 }
 
@@ -912,6 +913,7 @@ void listen("window-size-changed", ({ payload }) => {
 });
 
 applyTheme(prefs.theme);
+void appWin.setTheme(prefs.theme === "system" ? null : prefs.theme).catch(() => {});
 const stopSystemTheme = watchSystemTheme(() => {
   if (prefs.theme === "system") applyTheme("system");
 });
