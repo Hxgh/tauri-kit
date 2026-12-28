@@ -79,6 +79,7 @@ fn main() {
             desktop::reset_window,
             desktop::sync_snap_button,
             desktop::open_url,
+            desktop::update_state,
             desktop::check_update,
             desktop::download_update,
             desktop::pause_update,

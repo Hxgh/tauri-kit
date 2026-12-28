@@ -199,7 +199,7 @@ test("Web 端偏好、国际化、快捷键录制与格式化", async t => {
   sync(0, "apply", "settings", "i18n", "panel");
   const { preferences, resolveHeaderStyle } = await import(pathToFileURL(join(dest, "settings.ts")));
   const { translator, interpolate } = await import(pathToFileURL(join(dest, "i18n.ts")));
-  const { keyboardEventToShortcut, formatShortcutParts, formatShortcutReadable, formatBytes, formatVersionTransition, bindDialogBackdropClose, isActionableUpdateState, getUpdatePercent, shouldRecheckUpdate, hardenDesktop, startUpdateLifecycle } = await import(pathToFileURL(join(dest, "panel.ts")));
+  const { keyboardEventToShortcut, formatShortcutParts, formatShortcutReadable, formatBytes, formatVersionTransition, formatUpdateProgress, bindDialogBackdropClose, describeUpdateTrigger, isActionableUpdateState, shouldAutoCloseUpdateModal, getUpdatePercent, shouldRecheckUpdate, hardenDesktop, startUpdateLifecycle } = await import(pathToFileURL(join(dest, "panel.ts")));
 
   const p = preferences({ theme: "bad", scale: 999, favorite: 42 }, ["en"]);
   assert.deepEqual(p, { theme: "system", language: "system", scale: 999, favorite: 42 });
@@ -274,10 +274,57 @@ test("Web 端偏好、国际化、快捷键录制与格式化", async t => {
   assert.equal(isActionableUpdateState({ status: "available" }), true);
   assert.equal(isActionableUpdateState({ status: "error", stage: "check" }), false);
   assert.equal(isActionableUpdateState({ status: "error", stage: "download" }), true);
+  assert.equal(shouldAutoCloseUpdateModal(null), true);
+  assert.equal(shouldAutoCloseUpdateModal({ status: "idle" }), true);
+  assert.equal(shouldAutoCloseUpdateModal({ status: "up_to_date" }), true);
+  assert.equal(shouldAutoCloseUpdateModal({ status: "available" }), false);
+  assert.equal(shouldAutoCloseUpdateModal({ status: "error", stage: "check" }), false);
   assert.equal(getUpdatePercent({ status: "downloading", downloaded: 50, total: 200 }), 25);
   assert.equal(getUpdatePercent({ status: "paused", downloadedBytes: 1, totalBytes: 4 }), 25);
   assert.equal(getUpdatePercent({ status: "ready" }), 100);
   assert.equal(getUpdatePercent({ status: "downloading", downloaded: 10, total: null }), null);
+
+  assert.deepEqual(describeUpdateTrigger({ status: "up_to_date" }), {
+    visible: false, tone: "idle", percent: null, showRing: false,
+    ringDasharray: "64.403", ringOffset: 64.403, spinning: false, showDot: false,
+  });
+  assert.deepEqual(describeUpdateTrigger({ status: "available" }), {
+    visible: true, tone: "available", percent: null, showRing: false,
+    ringDasharray: "64.403", ringOffset: 64.403, spinning: false, showDot: true,
+  });
+  const dlHalf = describeUpdateTrigger({ status: "downloading", downloaded: 50, total: 100 });
+  assert.equal(dlHalf.showRing, true);
+  assert.equal(dlHalf.spinning, false);
+  assert.equal(dlHalf.showDot, false);
+  assert.equal(dlHalf.percent, 50);
+  assert.ok(Math.abs(dlHalf.ringOffset - 32.2015) < 1e-3);
+  const dlIndet = describeUpdateTrigger({ status: "downloading", downloaded: 50, total: null });
+  assert.equal(dlIndet.showRing, true);
+  assert.equal(dlIndet.spinning, true);
+  assert.equal(dlIndet.ringDasharray, "20 44.403");
+  const pausedNoTotal = describeUpdateTrigger({ status: "paused", downloaded: 10, total: null });
+  assert.equal(pausedNoTotal.showRing, false);
+  assert.equal(pausedNoTotal.showDot, true);
+  const readyTrig = describeUpdateTrigger({ status: "ready" });
+  assert.equal(readyTrig.showRing, true);
+  assert.equal(readyTrig.ringOffset, 0);
+  assert.equal(readyTrig.showDot, false);
+  const instTrig = describeUpdateTrigger({ status: "installing" });
+  assert.equal(instTrig.showRing, true);
+  assert.equal(instTrig.spinning, true);
+  assert.equal(instTrig.ringDasharray, "20 44.403");
+  const errTrig = describeUpdateTrigger({ status: "error", stage: "download" });
+  assert.equal(errTrig.tone, "error");
+  assert.equal(errTrig.showDot, true);
+  assert.equal(errTrig.showRing, false);
+  assert.equal(describeUpdateTrigger({ status: "error", stage: "check" }).visible, false);
+
+  assert.deepEqual(formatUpdateProgress({ status: "downloading", downloaded: 1024 * 1024, total: 2 * 1024 * 1024, speed_bps: 512 * 1024 }), {
+    percent: 50, transferred: "1.0 MB / 2.0 MB", speed: "512 KB/s", detail: "50% · 1.0 MB / 2.0 MB · 512 KB/s",
+  });
+  assert.deepEqual(formatUpdateProgress({ status: "paused", downloaded: 2048, total: 4096, speed_bps: 1000 }), {
+    percent: 50, transferred: "2 KB / 4 KB", speed: "", detail: "50% · 2 KB / 4 KB",
+  });
   assert.equal(shouldRecheckUpdate(0, 1000, 500), true);
   assert.equal(shouldRecheckUpdate(800, 1000, 500), false);
   assert.equal(shouldRecheckUpdate(500, 1000, 500), true);

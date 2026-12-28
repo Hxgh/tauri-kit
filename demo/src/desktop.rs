@@ -496,6 +496,16 @@ pub fn open_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn update_state(ctx: State<'_, DesktopCtx>) -> Result<UpdateState, String> {
+    if let Some(mock) = &ctx.mock
+        && mock.is_installed()
+    {
+        return Ok(mock.up_to_date_state());
+    }
+    Ok(ctx.updater.snapshot().await)
+}
+
+#[tauri::command]
 pub async fn check_update(
     app: AppHandle,
     ctx: State<'_, DesktopCtx>,
