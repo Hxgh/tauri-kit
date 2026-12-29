@@ -27,6 +27,19 @@ function fixture(t) {
   return { root, dest, kit, sync };
 }
 
+test("shell 同步动态托盘 API，刷新菜单不重建托盘或注册监听", t => {
+  const { dest, sync } = fixture(t);
+  sync(0, "apply", "window", "lifecycle", "macos", "windows", "shell");
+  assert.match(sync(0, "check", "--tracked", "--require-current"), /current shell\.rs/);
+  const shell = readFileSync(join(dest, "shell.rs"), "utf8");
+  assert.match(shell, /pub enum TrayEntry\s*\{[\s\S]*?items: Vec<TrayEntry>/);
+  const update = shell.match(/pub fn update_tray_extras\([\s\S]*?\n    \}/)?.[0];
+  assert.match(update, /entries: &\[TrayEntry\]/);
+  assert.match(update, /self\.run_main\(/);
+  assert.match(update, /\.set_menu\(Some\(/);
+  assert.doesNotMatch(update, /TrayIconBuilder|on_menu_event|remove_tray_by_id/);
+});
+
 test("只读、首次接入、无变化、升级、保留本地修改与全部模块同步", t => {
   const { dest, kit, sync } = fixture(t);
   sync(0, "check", "theme");

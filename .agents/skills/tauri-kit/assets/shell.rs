@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 use tauri::image::Image;
-use tauri::menu::{MenuBuilder, MenuItem};
+use tauri::menu::{MenuBuilder, MenuItem, MenuItemKind, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
 
@@ -45,6 +45,46 @@ pub struct WindowSizeSnapshot {
     pub is_default: bool,
 }
 
+/// Custom IDs are handled by the host's menu listener; "show" and "quit" are reserved.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrayEntry {
+    Item {
+        id: String,
+        label: String,
+        enabled: bool,
+    },
+    Submenu {
+        id: String,
+        label: String,
+        items: Vec<TrayEntry>,
+    },
+    Separator,
+}
+
+impl TrayEntry {
+    fn build(&self, app: &AppHandle) -> tauri::Result<MenuItemKind<tauri::Wry>> {
+        Ok(match self {
+            Self::Item { id, label, enabled } => MenuItemKind::MenuItem(MenuItem::with_id(
+                app,
+                id.as_str(),
+                label,
+                *enabled,
+                None::<&str>,
+            )?),
+            Self::Submenu { id, label, items } => {
+                let mut submenu = SubmenuBuilder::with_id(app, id.as_str(), label);
+                for item in items {
+                    submenu = submenu.item(&item.build(app)?);
+                }
+                MenuItemKind::Submenu(submenu.build()?)
+            }
+            Self::Separator => MenuItemKind::Predefined(PredefinedMenuItem::separator(app)?),
+        })
+    }
+}
+
+#[derive(Clone)]
 struct TrayItems {
     show: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
@@ -60,7 +100,7 @@ pub struct ShellState {
     compact_header: AtomicBool,
     bounds_path: PathBuf,
     bounds: Mutex<WindowBounds>,
-    tray_items: Mutex<Option<TrayItems>>,
+    tray_items: Arc<Mutex<Option<TrayItems>>>,
 }
 
 impl ShellState {
@@ -90,7 +130,7 @@ impl ShellState {
             compact_header: AtomicBool::new(false),
             bounds_path,
             bounds: Mutex::new(initial),
-            tray_items: Mutex::new(None),
+            tray_items: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -217,13 +257,43 @@ impl ShellState {
         quit_label: &str,
         tooltip: Option<&str>,
     ) {
-        if let Ok(Some(pair)) = self.tray_items.lock().as_deref() {
+        let items = self
+            .tray_items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(pair) = items {
             let _ = pair.show.set_text(show_label);
             let _ = pair.quit.set_text(quit_label);
         }
         if let Some((tip, tray)) = tooltip.zip(app.tray_by_id(self.cfg.tray_id)) {
             let _ = tray.set_tooltip(Some(tip));
         }
+    }
+
+    /// Replace only the entries between "show" and the separator before "quit".
+    #[allow(dead_code)]
+    pub fn update_tray_extras(&self, app: &AppHandle, entries: &[TrayEntry]) -> tauri::Result<()> {
+        let tray_id = self.cfg.tray_id;
+        let items = Arc::clone(&self.tray_items);
+        let mut entries = entries.to_vec();
+        entries.push(TrayEntry::Separator);
+        entries.dedup_by(|a, b| matches!((a, b), (TrayEntry::Separator, TrayEntry::Separator)));
+        self.run_main(app, move |app| {
+            let Some(tray) = app.tray_by_id(tray_id) else {
+                return Ok(());
+            };
+            let pair = items.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some(pair) = pair else {
+                return Ok(());
+            };
+            let mut menu = MenuBuilder::new(app).item(&pair.show);
+            for entry in entries {
+                menu = menu.item(&entry.build(app)?);
+            }
+            tray.set_menu(Some(menu.item(&pair.quit).build()?))
+        })
+        .unwrap_or(Ok(()))
     }
 
     pub fn current_size(&self) -> WindowSizeSnapshot {
