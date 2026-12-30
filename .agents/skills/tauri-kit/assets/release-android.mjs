@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -119,8 +119,22 @@ export function assertManifestNotDebuggable(xmltreeOutput) {
     throw Error("Forbidden debuggable Android APK (AndroidManifest.xml)");
 }
 
+export function normalizeApksignerOutput(output) {
+  const cleaned = String(output ?? "")
+    .replace(/[\u001b\u009b][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]+)*)?\u0007)|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g, "")
+    .replace(/\r/g, "");
+  return cleaned
+    .split("\n")
+    .map((line) => {
+      const match = /^(.*Signer\s+#\d+\s+certificate\s+SHA-256\s+digest\s*:\s*)([a-f\d](?:[\s:.-]*[a-f\d]){63})\s*$/i.exec(line);
+      if (!match) return line;
+      return `${match[1]}${match[2].replace(/[^a-f\d]/gi, "").toLowerCase()}`;
+    })
+    .join("\n");
+}
+
 export function parseApksignerCertSha256(output) {
-  const text = String(output ?? "");
+  const text = normalizeApksignerOutput(output);
   const matches = [...text.matchAll(/Signer #(\d+) certificate SHA-256 digest:\s*([a-f0-9]{64})/gi)];
   if (!matches.length) throw Error("Missing signing certificate SHA-256 in apksigner output");
   if (matches.length > 1) throw Error("Unexpected multiple APK signers");
@@ -144,9 +158,17 @@ export function findAndroidTool(name, env = process.env) {
 }
 
 function defaultExec(tool, args) {
-  return execFileSync(findAndroidTool(tool), args, {
+  const result = spawnSync(findAndroidTool(tool), args, {
     encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 32 * 1024 * 1024,
   });
+  if (result.error) throw result.error;
+  const stdout = result.stdout ?? "";
+  const stderr = result.stderr ?? "";
+  const combined = stderr ? `${stdout}\n${stderr}` : stdout;
+  if (result.status !== 0) {
+    throw Error(combined.trim() || `${tool} exited with status ${result.status}`);
+  }
+  return tool === "apksigner" ? combined : stdout;
 }
 
 export function verifyAndroidApk({

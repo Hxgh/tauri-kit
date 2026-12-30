@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, realpathSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { EXPECTED_ICO_SIZES, inspectIcoBuffer, validateIcoFile } from "./.agents/skills/tauri-kit/scripts/check-icon.mjs";
+import { EXPECTED_ICO_SIZES, inspectIcoBuffer, inspectOpaqueSquarePng, inspectTrayPng, validateIcoFile } from "./.agents/skills/tauri-kit/scripts/check-icon.mjs";
 import { computeMakeLatest, readVersionFromSource, resolveReleaseMeta, verifyRemoteTag, verifyTag } from "./.agents/skills/tauri-kit/assets/release-meta.mjs";
 import { parseMinisignPubkey, parseMinisignSig, verifyFileMinisign } from "./.agents/skills/tauri-kit/assets/release-verify.mjs";
 import { inspectApk16kBuffer, parseAapt2Badging, parseApksignerCertSha256, assertManifestNotDebuggable, verifyAndroidApk } from "./.agents/skills/tauri-kit/assets/release-android.mjs";
@@ -852,6 +852,12 @@ test("Android APK 实测门禁：校验 16 KB ZIP/ELF 对齐、证书指纹、�
   assert.throws(() => assertManifestNotDebuggable("A: android:debuggable(0x0101000f)=(type 0x12)0xffffffff"), /Forbidden debuggable/);
   const cert = "ab".repeat(32);
   assert.equal(parseApksignerCertSha256(`Signer #1 certificate SHA-256 digest: ${cert.toUpperCase()}\n`), cert);
+  const spaced = cert.match(/../g).join(":").toUpperCase();
+  assert.equal(parseApksignerCertSha256(`\u001b[32mSigner #1 certificate SHA-256 digest: ${spaced}\u001b[0m\r\n`), cert);
+  assert.throws(
+    () => parseApksignerCertSha256(`Signer #1 certificate SHA-256 digest: ${cert}\nSigner #2 certificate SHA-256 digest: ${"cd".repeat(32)}\n`),
+    /multiple APK signers/,
+  );
 
   const fakeExec = (tool, args) => {
     if (tool === "zipalign") return "";
@@ -1103,6 +1109,26 @@ test("check-icon.mjs 校验 Windows 7 帧 ICO 二进制结构并拒绝畸形图�
 
   const truncated = validBuf.subarray(0, validBuf.length - 10);
   assert.throws(() => inspectIcoBuffer(truncated), /out of bounds/);
+
+  const trayPath = join(import.meta.dirname, "demo/icons/tray-template.png");
+  const trayCli = spawnSync(
+    process.execPath,
+    [join(import.meta.dirname, ".agents/skills/tauri-kit/scripts/check-icon.mjs"), "--tray", trayPath],
+    { encoding: "utf8" },
+  );
+  assert.equal(trayCli.status, 0, trayCli.stderr + trayCli.stdout);
+  assert.throws(() => inspectTrayPng(readFileSync(join(import.meta.dirname, "demo/icons/icon.png"))), /36x36/);
+
+  const paddedIcon = readFileSync(join(import.meta.dirname, "demo/icons/icon.png"));
+  assert.throws(() => inspectOpaqueSquarePng(paddedIcon), /must be fully opaque square/);
+  const winRs = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/windows.rs"), "utf8");
+  for (const sym of ["taskbar_is_light", "tray_icon_size", "is_monochrome_black_rgba", "tint_tray_template", "watch_taskbar_theme"]) {
+    assert(winRs.includes(`pub fn ${sym}`), sym);
+  }
+  assert(!/\bextern\s+"system"\s*\{/.test(winRs.replace(/unsafe\s+extern\s+"system"/g, "unsafe_extern")), "windows.rs 不应含仅 2021 的裸 extern 块");
+  assert(!winRs.includes('unsafe extern "system" {'), "windows.rs 不应含仅 2024 的 unsafe extern 块");
+  const shellRs = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/shell.rs"), "utf8");
+  assert(shellRs.includes("windows::is_monochrome_black_rgba") && shellRs.includes("windows::watch_taskbar_theme"));
 });
 
 test("隐私与本地规则边界：排除本地补充文件且公开源码不含本机路径", () => {

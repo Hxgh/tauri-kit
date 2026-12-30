@@ -101,6 +101,10 @@ pub struct ShellState {
     bounds_path: PathBuf,
     bounds: Mutex<WindowBounds>,
     tray_items: Arc<Mutex<Option<TrayItems>>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    tray_template: Mutex<Option<(Vec<u8>, u32, u32)>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    tray_watcher_started: AtomicBool,
 }
 
 impl ShellState {
@@ -131,6 +135,8 @@ impl ShellState {
             bounds_path,
             bounds: Mutex::new(initial),
             tray_items: Arc::new(Mutex::new(None)),
+            tray_template: Mutex::new(None),
+            tray_watcher_started: AtomicBool::new(false),
         })
     }
 
@@ -219,10 +225,29 @@ impl ShellState {
             });
         }
 
+        #[cfg(windows)]
+        let (tray_icon, used_template) = if windows::is_monochrome_black_rgba(icon.rgba()) {
+            let raw = (icon.rgba().to_vec(), icon.width(), icon.height());
+            let sz = windows::tray_icon_size();
+            let tinted =
+                windows::tint_tray_template(&raw.0, raw.1, raw.2, windows::taskbar_is_light(), sz);
+            if let Ok(mut tpl) = self.tray_template.lock() {
+                *tpl = Some(raw);
+            }
+            (Image::new_owned(tinted, sz as u32, sz as u32), true)
+        } else {
+            if let Ok(mut tpl) = self.tray_template.lock() {
+                *tpl = None;
+            }
+            (icon, false)
+        };
+        #[cfg(not(windows))]
+        let tray_icon = icon;
+
         let me_menu = Arc::clone(self);
         let me_click = Arc::clone(self);
         TrayIconBuilder::with_id(self.cfg.tray_id)
-            .icon(icon)
+            .icon(tray_icon)
             .icon_as_template(cfg!(target_os = "macos"))
             .tooltip(self.cfg.tooltip)
             .menu(&menu)
@@ -247,6 +272,37 @@ impl ShellState {
                 }
             })
             .build(app)?;
+
+        #[cfg(windows)]
+        if used_template && !self.tray_watcher_started.swap(true, Ordering::SeqCst) {
+            let weak = Arc::downgrade(self);
+            let app_h = app.clone();
+            windows::watch_taskbar_theme(move || {
+                let Some(me) = weak.upgrade() else {
+                    return;
+                };
+                if !me.tray_enabled.load(Ordering::Relaxed) {
+                    return;
+                }
+                let tpl = me
+                    .tray_template
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let Some((bytes, w, h)) = tpl else {
+                    return;
+                };
+                let tray_id = me.cfg.tray_id;
+                let sz = windows::tray_icon_size();
+                let tinted =
+                    windows::tint_tray_template(&bytes, w, h, windows::taskbar_is_light(), sz);
+                let _ = me.run_main(&app_h, move |a| {
+                    if let Some(tray) = a.tray_by_id(tray_id) {
+                        let _ = tray.set_icon(Some(Image::new_owned(tinted, sz as u32, sz as u32)));
+                    }
+                });
+            });
+        }
         Ok(())
     }
 
