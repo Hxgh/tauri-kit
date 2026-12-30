@@ -103,12 +103,28 @@ jobs:
           set -euo pipefail
           shopt -s dotglob nullglob
           mkdir dist-release
-          for file in incoming/*/*; do
-            test -f "$file" && test ! -L "$file" && test ! -e "dist-release/${file##*/}" || {
-              echo "Invalid or duplicate artifact: $file" >&2
+          # actions/download-artifact extracts a single matched artifact directly into path,
+          # and multiple matched artifacts into path/<artifact-name>/.
+          for entry in incoming/*; do
+            test ! -L "$entry" || {
+              echo "Invalid or duplicate artifact: $entry" >&2
               exit 1
             }
-            mv "$file" dist-release/
+            if test -d "$entry"; then
+              for file in "$entry"/*; do
+                test -f "$file" && test ! -L "$file" && test ! -e "dist-release/${file##*/}" || {
+                  echo "Invalid or duplicate artifact: $file" >&2
+                  exit 1
+                }
+                mv "$file" dist-release/
+              done
+            else
+              test -f "$entry" && test ! -e "dist-release/${entry##*/}" || {
+                echo "Invalid or duplicate artifact: $entry" >&2
+                exit 1
+              }
+              mv "$entry" dist-release/
+            fi
           done
           mode="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).minisign)' "repo/${CONFIG_PATH}")"
           skip_flag=()
