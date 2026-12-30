@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { EXPECTED_ICO_SIZES, inspectIcoBuffer, inspectOpaqueSquarePng, inspectTrayPng, validateIcoFile } from "./.agents/skills/tauri-kit/scripts/check-icon.mjs";
 import { computeMakeLatest, readVersionFromSource, resolveReleaseMeta, verifyRemoteTag, verifyTag } from "./.agents/skills/tauri-kit/assets/release-meta.mjs";
 import { parseMinisignPubkey, parseMinisignSig, verifyFileMinisign } from "./.agents/skills/tauri-kit/assets/release-verify.mjs";
-import { inspectApk16kBuffer, parseAapt2Badging, parseApksignerCertSha256, assertManifestNotDebuggable, verifyAndroidApk } from "./.agents/skills/tauri-kit/assets/release-android.mjs";
+import { findAndroidTool, inspectApk16kBuffer, parseAapt2Badging, parseApksignerCertSha256, assertManifestNotDebuggable, verifyAndroidApk } from "./.agents/skills/tauri-kit/assets/release-android.mjs";
 import { packRelease, planSign, validateConfig } from "./.agents/skills/tauri-kit/assets/release-pack.mjs";
 import { publishRelease, verifyUploadedAssets } from "./.agents/skills/tauri-kit/assets/release-publish.mjs";
 
@@ -854,10 +854,28 @@ test("Android APK 实测门禁：校验 16 KB ZIP/ELF 对齐、证书指纹、�
   assert.equal(parseApksignerCertSha256(`Signer #1 certificate SHA-256 digest: ${cert.toUpperCase()}\n`), cert);
   const spaced = cert.match(/../g).join(":").toUpperCase();
   assert.equal(parseApksignerCertSha256(`\u001b[32mSigner #1 certificate SHA-256 digest: ${spaced}\u001b[0m\r\n`), cert);
+  assert.equal(parseApksignerCertSha256(`Signer #1 (release) certificate SHA-256 digest: ${cert.toUpperCase()}\n`), cert);
+  assert.throws(
+    () => parseApksignerCertSha256("Verifies\nDOES NOT PRINT DIGEST\n"),
+    /Missing signing certificate SHA-256 in apksigner output \(Verifies \| DOES NOT PRINT DIGEST\)/,
+  );
   assert.throws(
     () => parseApksignerCertSha256(`Signer #1 certificate SHA-256 digest: ${cert}\nSigner #2 certificate SHA-256 digest: ${"cd".repeat(32)}\n`),
     /multiple APK signers/,
   );
+
+  const sdkDir = mkdtempSync(join(realpathSync(tmpdir()), "kit-sdk-"));
+  t.after(() => rmSync(sdkDir, { recursive: true, force: true }));
+  for (const ver of ["36.1.0", "37.0.0"]) {
+    const dir = join(sdkDir, "build-tools", ver);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "apksigner"), "");
+  }
+  assert.equal(findAndroidTool("apksigner", { ANDROID_HOME: sdkDir }), join(sdkDir, "build-tools", "37.0.0", "apksigner"));
+  assert.equal(findAndroidTool("apksigner", { ANDROID_HOME: sdkDir }, "36.1.0"), join(sdkDir, "build-tools", "36.1.0", "apksigner"));
+  assert.equal(findAndroidTool("apksigner", { ANDROID_HOME: sdkDir, ANDROID_BUILD_TOOLS_VERSION: "36.1.0" }), join(sdkDir, "build-tools", "36.1.0", "apksigner"));
+  assert.throws(() => findAndroidTool("apksigner", { ANDROID_HOME: sdkDir }, "../bad"), /Invalid Android build-tools version/);
+  assert.throws(() => findAndroidTool("apksigner", { ANDROID_HOME: sdkDir }, "35.0.0"), /missing tool: apksigner/);
 
   const fakeExec = (tool, args) => {
     if (tool === "zipalign") return "";
@@ -1124,6 +1142,10 @@ test("check-icon.mjs 校验 Windows 7 帧 ICO 二进制结构并拒绝畸形图�
   const winRs = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/windows.rs"), "utf8");
   for (const sym of ["taskbar_is_light", "tray_icon_size", "is_monochrome_black_rgba", "tint_tray_template", "watch_taskbar_theme"]) {
     assert(winRs.includes(`pub fn ${sym}`), sym);
+  }
+  for (const tok of ["Shell_TrayWnd", "GetDpiForWindow", "GetSystemMetricsForDpi", "Win32_UI_HiDpi"]) {
+    const hay = tok === "Win32_UI_HiDpi" ? readFileSync(join(import.meta.dirname, "demo/Cargo.toml"), "utf8") : winRs;
+    assert(hay.includes(tok), tok);
   }
   assert(!/\bextern\s+"system"\s*\{/.test(winRs.replace(/unsafe\s+extern\s+"system"/g, "unsafe_extern")), "windows.rs 不应含仅 2021 的裸 extern 块");
   assert(!winRs.includes('unsafe extern "system" {'), "windows.rs 不应含仅 2024 的 unsafe extern 块");

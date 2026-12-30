@@ -126,27 +126,54 @@ export function normalizeApksignerOutput(output) {
   return cleaned
     .split("\n")
     .map((line) => {
-      const match = /^(.*Signer\s+#\d+\s+certificate\s+SHA-256\s+digest\s*:\s*)([a-f\d](?:[\s:.-]*[a-f\d]){63})\s*$/i.exec(line);
+      const match = /^(.*Signer\s+#\d+(?:\s*\([^)]*\))?\s+certificate\s+SHA-256\s+digest\s*:\s*)([a-f\d](?:[\s:.-]*[a-f\d]){63})\s*$/i.exec(line);
       if (!match) return line;
       return `${match[1]}${match[2].replace(/[^a-f\d]/gi, "").toLowerCase()}`;
     })
     .join("\n");
 }
 
+function sanitizeDiagnostic(text, limit = 400) {
+  const compact = String(text ?? "")
+    .replace(/[^\x20-\x7e\n]/g, "")
+    .split("\n")
+    .map(line => line.trim())
+    .filter(Boolean)
+    .slice(0, 6)
+    .join(" | ");
+  return compact.length > limit ? `${compact.slice(0, limit)}...` : compact;
+}
+
 export function parseApksignerCertSha256(output) {
   const text = normalizeApksignerOutput(output);
-  const matches = [...text.matchAll(/Signer #(\d+) certificate SHA-256 digest:\s*([a-f0-9]{64})/gi)];
-  if (!matches.length) throw Error("Missing signing certificate SHA-256 in apksigner output");
+  const matches = [...text.matchAll(/Signer\s+#(\d+)(?:\s*\([^)]*\))?\s+certificate\s+SHA-256\s+digest\s*:\s*([a-f0-9]{64})/gi)];
+  if (!matches.length) {
+    const preview = sanitizeDiagnostic(text);
+    throw Error(
+      preview
+        ? `Missing signing certificate SHA-256 in apksigner output (${preview})`
+        : "Missing signing certificate SHA-256 in apksigner output",
+    );
+  }
   if (matches.length > 1) throw Error("Unexpected multiple APK signers");
   return matches[0][2].toLowerCase();
 }
 
-export function findAndroidTool(name, env = process.env) {
+export function findAndroidTool(name, env = process.env, buildToolsVersion = env.ANDROID_BUILD_TOOLS_VERSION) {
   const sdk = env.ANDROID_HOME || env.ANDROID_SDK_ROOT;
   if (sdk) {
     const btDir = join(sdk, "build-tools");
     const info = lstatSync(btDir, { throwIfNoEntry: false });
     if (info?.isDirectory()) {
+      const preferred = typeof buildToolsVersion === "string" ? buildToolsVersion.trim() : "";
+      if (preferred) {
+        if (!/^\d+(?:\.\d+)*(?:-[a-zA-Z0-9.-]+)?$/.test(preferred)) {
+          throw Error(`Invalid Android build-tools version: ${preferred}`);
+        }
+        const pinned = join(btDir, preferred, name);
+        if (lstatSync(pinned, { throwIfNoEntry: false })?.isFile()) return pinned;
+        throw Error(`Requested Android build-tools ${preferred} missing tool: ${name}`);
+      }
       const versions = readdirSync(btDir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
       for (const ver of versions) {
         const candidate = join(btDir, ver, name);
@@ -157,8 +184,8 @@ export function findAndroidTool(name, env = process.env) {
   return name;
 }
 
-function defaultExec(tool, args) {
-  const result = spawnSync(findAndroidTool(tool), args, {
+function defaultExec(tool, args, buildToolsVersion) {
+  const result = spawnSync(findAndroidTool(tool, process.env, buildToolsVersion), args, {
     encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 32 * 1024 * 1024,
   });
   if (result.error) throw result.error;
@@ -173,7 +200,7 @@ function defaultExec(tool, args) {
 
 export function verifyAndroidApk({
   apkPath, expectedPackage, expectedCertSha256, minVersionCode, requireNativeLibs = false,
-  exec = defaultExec,
+  buildToolsVersion, exec = (tool, args) => defaultExec(tool, args, buildToolsVersion),
 }) {
   const fullPath = resolve(apkPath);
   const stat = lstatSync(fullPath, { throwIfNoEntry: false });
@@ -217,14 +244,15 @@ if (isMain) {
   const str = { type: "string" }, flag = { type: "boolean" };
   const { values } = parseArgs({ options: {
     apk: str, "expected-package": str, "expected-cert-sha256": str,
-    "min-version-code": str, "require-native-libs": flag, out: str,
+    "min-version-code": str, "build-tools": str, "require-native-libs": flag, out: str,
   } });
-  if (!values.apk) throw Error("Usage: release-android.mjs --apk <file.apk> [--expected-package <pkg>] [--expected-cert-sha256 <hex>] [--min-version-code <n>] [--out <meta.json>]");
+  if (!values.apk) throw Error("Usage: release-android.mjs --apk <file.apk> [--expected-package <pkg>] [--expected-cert-sha256 <hex>] [--min-version-code <n>] [--build-tools <ver>] [--out <meta.json>]");
   const result = verifyAndroidApk({
     apkPath: values.apk,
     expectedPackage: values["expected-package"],
     expectedCertSha256: values["expected-cert-sha256"],
     minVersionCode: values["min-version-code"] ? Number(values["min-version-code"]) : undefined,
+    buildToolsVersion: values["build-tools"],
     requireNativeLibs: Boolean(values["require-native-libs"]),
   });
   const payload = {
