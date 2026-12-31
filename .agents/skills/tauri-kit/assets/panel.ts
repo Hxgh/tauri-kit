@@ -850,7 +850,7 @@ export function renderReleaseNotes(container: HTMLElement, raw: string | null | 
     }
     const ul = t.match(/^[-*]\s+(.+)$/);
     if (ul?.[1]) {
-      if (listKind !== "ul") { flushList(); list = document.createElement("ul"); listKind = "ul"; }
+      if (!list || listKind !== "ul") { flushList(); list = document.createElement("ul"); listKind = "ul"; }
       const li = document.createElement("li");
       appendInline(li, ul[1]);
       list.append(li);
@@ -858,7 +858,7 @@ export function renderReleaseNotes(container: HTMLElement, raw: string | null | 
     }
     const ol = t.match(/^\d+[.)]\s+(.+)$/);
     if (ol?.[1]) {
-      if (listKind !== "ol") { flushList(); list = document.createElement("ol"); listKind = "ol"; }
+      if (!list || listKind !== "ol") { flushList(); list = document.createElement("ol"); listKind = "ol"; }
       const li = document.createElement("li");
       appendInline(li, ol[1]);
       list.append(li);
