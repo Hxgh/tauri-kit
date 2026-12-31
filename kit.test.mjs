@@ -1380,6 +1380,8 @@ test("配置前置校验、清单一致性、稳定 build-tools 选择、透明 
 
   const theme = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/theme.css"), "utf8");
   assert(theme.includes("@supports not (color: light-dark("));
+  const panelSrc = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/panel.ts"), "utf8");
+  assert(panelSrc.includes("Array.from(rec.addedNodes)") && panelSrc.includes("Array.from(rec.removedNodes)"));
   const metaWf = readFileSync(join(import.meta.dirname, ".github/workflows/release-meta.yml"), "utf8");
   assert(metaWf.includes("--validate-config"));
   const pubCheck = spawnSync(process.execPath, [join(import.meta.dirname, ".agents/skills/tauri-kit/templates/check-public.mjs")], {

@@ -334,8 +334,8 @@ export function setupWindowChrome(
           const el = rec.target as Element;
           if (el === root || el.matches?.(dialogSel)) { schedule(); return; }
         } else {
-          for (const node of rec.addedNodes) if (hasDialogNode(node)) { schedule(); return; }
-          for (const node of rec.removedNodes) if (hasDialogNode(node)) { schedule(); return; }
+          for (const node of Array.from(rec.addedNodes)) if (hasDialogNode(node)) { schedule(); return; }
+          for (const node of Array.from(rec.removedNodes)) if (hasDialogNode(node)) { schedule(); return; }
         }
       }
     })

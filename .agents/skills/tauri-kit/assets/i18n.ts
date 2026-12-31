@@ -4,7 +4,7 @@ export function resolveLocale(
   locales: readonly string[],
   fallback: string,
 ) {
-  const norm = (t: string) => t.toLowerCase().replaceAll("_", "-");
+  const norm = (t: string) => t.toLowerCase().replace(/_/g, "-");
   const zhScript = (t: string) => {
     const parts = t.split("-");
     if (parts[0] !== "zh") return null;
