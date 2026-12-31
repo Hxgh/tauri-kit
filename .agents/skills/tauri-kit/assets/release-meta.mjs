@@ -6,10 +6,10 @@ import { parseArgs } from "node:util";
 
 export function parseSemver(raw) {
   const match = typeof raw === "string" &&
-    /^v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?(?:\+([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?$/.exec(raw);
+    /^[vV]?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?(?:\+([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?$/.exec(raw);
   if (!match || match[2]?.split(".").some(id => /^0\d+$/.test(id)))
     throw Error("Invalid SemVer: " + raw);
-  return { version: raw.replace(/^v/, ""), core: match[1], prerelease: Boolean(match[2]), build: match[3] ?? "" };
+  return { version: raw.replace(/^[vV]/, ""), core: match[1], prerelease: Boolean(match[2]), build: match[3] ?? "" };
 }
 
 export function compareStableSemver(a, b) {

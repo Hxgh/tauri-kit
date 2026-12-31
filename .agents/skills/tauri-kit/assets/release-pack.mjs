@@ -42,6 +42,16 @@ export function validateConfig(config, version = "0.0.0", tag = "v" + version) {
   return specs;
 }
 
+export function assertConfigPubkey(config, rootDir = process.cwd()) {
+  if (config.minisign === "required" && (typeof config.pubkeyPath !== "string" || !config.pubkeyPath.trim()))
+    throw Error("Missing pubkeyPath for minisign=required");
+  if (config.pubkeyPath !== undefined) {
+    if (typeof config.pubkeyPath !== "string" || !config.pubkeyPath.trim())
+      throw Error("Invalid pubkeyPath");
+    parseMinisignPubkey(read(resolve(rootDir, config.pubkeyPath)));
+  }
+}
+
 function inspect({ config, dir, tag, version }, packing) {
   const specs = validateConfig(config, version, tag);
   if (!lstatSync(dir).isDirectory()) throw Error("Expected release directory");
@@ -210,24 +220,35 @@ if (isMain) {
   const str = { type: "string" }, flag = { type: "boolean" };
   const { values: args } = parseArgs({ options: {
     config: str, dir: str, tag: str, version: str, repo: str, notes: str,
-    "plan-sign": flag, pack: flag, "skip-sign": flag, "require-signatures": flag,
-    "pubkey-env": str, "notes-file": str, "android-meta": str, "pub-date": str,
-    "signer-workflow": str,
+    "validate-config": flag, "plan-sign": flag, pack: flag, "skip-sign": flag,
+    "require-signatures": flag, "pubkey-env": str, "notes-file": str,
+    "android-meta": str, "pub-date": str, "signer-workflow": str,
   } });
-  if (Boolean(args["plan-sign"]) === Boolean(args.pack) || !args.tag || !args.version ||
-      (args["notes-file"] && args.notes !== undefined) || (args.pack && args["skip-sign"]))
-    throw Error("Use --plan-sign or --pack with --config --dir --tag --version");
-  const options = { config: json(args.config), rootDir: dirname(resolve(args.config)),
-    dir: args.dir, version: args.version, tag: args.tag };
-  if (args["plan-sign"]) {
-    for (const name of planSign({ ...options, skipSign: args["skip-sign"] })) console.log(name);
+  const modes = [args["validate-config"], args["plan-sign"], args.pack].filter(Boolean).length;
+  if (modes !== 1 || !args.config)
+    throw Error("Use exactly one of --validate-config, --plan-sign, or --pack with --config");
+  const config = json(args.config);
+  const rootDir = dirname(resolve(args.config));
+  if (args["validate-config"]) {
+    const ver = args.version ?? "0.0.0";
+    const t = args.tag ?? "v" + ver;
+    validateConfig(config, ver, t);
+    assertConfigPubkey(config, rootDir);
+    console.log(JSON.stringify({ ok: true, slug: config.slug, minisign: config.minisign }));
   } else {
-    await packRelease({ ...options, repo: args.repo, pubDate: args["pub-date"],
-      pubkey: args["pubkey-env"] ? process.env[args["pubkey-env"]] : undefined,
-      notes: args["notes-file"] ? read(args["notes-file"]).trim() : args.notes,
-      androidMeta: args["android-meta"] ? json(args["android-meta"]) : undefined,
-      requireSignatures: args["require-signatures"],
-      signerWorkflow: args["signer-workflow"],
-    });
+    if (!args.tag || !args.version || (args["notes-file"] && args.notes !== undefined) || (args.pack && args["skip-sign"]))
+      throw Error("Use --plan-sign or --pack with --config --dir --tag --version");
+    const options = { config, rootDir, dir: args.dir, version: args.version, tag: args.tag };
+    if (args["plan-sign"]) {
+      for (const name of planSign({ ...options, skipSign: args["skip-sign"] })) console.log(name);
+    } else {
+      await packRelease({ ...options, repo: args.repo, pubDate: args["pub-date"],
+        pubkey: args["pubkey-env"] ? process.env[args["pubkey-env"]] : undefined,
+        notes: args["notes-file"] ? read(args["notes-file"]).trim() : args.notes,
+        androidMeta: args["android-meta"] ? json(args["android-meta"]) : undefined,
+        requireSignatures: args["require-signatures"],
+        signerWorkflow: args["signer-workflow"],
+      });
+    }
   }
 }

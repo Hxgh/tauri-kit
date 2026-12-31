@@ -36,6 +36,23 @@ jobs:
       - name: Run kit tests
         run: node --test
 
+      - name: Verify demo kit sync, icons, templates, and TS syntax
+        run: |
+          set -euo pipefail
+          node .agents/skills/tauri-kit/scripts/sync.mjs check "$PWD/demo/src/kit" --tracked --require-current
+          node .agents/skills/tauri-kit/scripts/sync.mjs check "$PWD/demo/web/kit" --tracked --require-current
+          node .agents/skills/tauri-kit/scripts/check-icon.mjs demo/icons/icon.ico --tray demo/icons/tray-template.png
+          node .agents/skills/tauri-kit/templates/check-public.mjs
+          node --input-type=module -e '
+            import { readdirSync, readFileSync } from "node:fs";
+            import { stripTypeScriptTypes } from "node:module";
+            import { validateConfig } from "./.agents/skills/tauri-kit/assets/release-pack.mjs";
+            validateConfig(JSON.parse(readFileSync(".agents/skills/tauri-kit/templates/release.config.json", "utf8")));
+            for (const f of readdirSync(".agents/skills/tauri-kit/assets")) {
+              if (f.endsWith(".ts")) stripTypeScriptTypes(readFileSync(".agents/skills/tauri-kit/assets/" + f, "utf8"), { mode: "strip" });
+            }
+          '
+
       - name: Validate workflow YAML
         run: |
           ruby -ryaml -e '
@@ -44,3 +61,27 @@ jobs:
               puts "OK #{f}"
             end
           '
+
+  demo-macos:
+    name: Demo Rust Clippy & Unit Tests (macOS)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install 1.90.0 --profile minimal --component clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: demo -> target
+
+      - name: Lint demo Rust
+        run: cargo +1.90.0 clippy --locked --manifest-path demo/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test demo Rust
+        run: cargo +1.90.0 test --locked --manifest-path demo/Cargo.toml

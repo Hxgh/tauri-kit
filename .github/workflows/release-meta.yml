@@ -82,7 +82,7 @@ jobs:
           package-manager-cache: false
 
       - id: info
-        name: Validate version files and resolve metadata
+        name: Validate config, version files, and resolve metadata
         env:
           GH_TOKEN: ${{ github.token }}
           CONFIG_PATH: ${{ inputs.config_path }}
@@ -90,4 +90,5 @@ jobs:
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
+          node _tauri-kit/.agents/skills/tauri-kit/assets/release-pack.mjs --validate-config --config "repo/${CONFIG_PATH}"
           node _tauri-kit/.agents/skills/tauri-kit/assets/release-meta.mjs --config "repo/${CONFIG_PATH}"

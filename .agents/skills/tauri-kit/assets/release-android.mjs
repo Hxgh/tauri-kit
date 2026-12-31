@@ -174,7 +174,23 @@ export function findAndroidTool(name, env = process.env, buildToolsVersion = env
         if (lstatSync(pinned, { throwIfNoEntry: false })?.isFile()) return pinned;
         throw Error(`Requested Android build-tools ${preferred} missing tool: ${name}`);
       }
-      const versions = readdirSync(btDir).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+      const parseBt = v => {
+        const m = /^(\d+(?:\.\d+)*)(?:-(.+))?$/.exec(v);
+        return m ? { nums: m[1].split(".").map(Number), pre: m[2] ?? "" } : null;
+      };
+      const versions = readdirSync(btDir).sort((a, b) => {
+        const pa = parseBt(a), pb = parseBt(b);
+        if (pa && pb) {
+          if (Boolean(pa.pre) !== Boolean(pb.pre)) return pa.pre ? 1 : -1;
+          const len = Math.max(pa.nums.length, pb.nums.length);
+          for (let i = 0; i < len; i++) {
+            const diff = (pb.nums[i] ?? 0) - (pa.nums[i] ?? 0);
+            if (diff !== 0) return diff;
+          }
+          return pb.pre.localeCompare(pa.pre, undefined, { numeric: true });
+        }
+        return b.localeCompare(a, undefined, { numeric: true });
+      });
       for (const ver of versions) {
         const candidate = join(btDir, ver, name);
         if (lstatSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;

@@ -221,8 +221,14 @@ test("Web 端偏好、国际化、快捷键录制与格式化", async t => {
   assert.equal(resolveHeaderStyle("compact"), "compact");
   assert.equal(resolveHeaderStyle("other"), "standard");
   assert.equal(resolveHeaderStyle(undefined), "standard");
+  assert.equal(resolveHeaderStyle(undefined, "compact"), "compact");
+  assert.equal(resolveHeaderStyle("standard", "compact"), "standard");
   const tr = translator({ en: { save: "Save", cancel: "Cancel" }, "zh-CN": { save: "保存" } }, p.language, ["zh-Hans"], "en");
   assert.deepEqual(["save", "cancel", "x"].map(tr), ["保存", "Cancel", "x"]);
+  const trUnder = translator({ en: { save: "Save" }, "zh-CN": { save: "保存" } }, "system", ["zh_CN"], "en");
+  assert.equal(trUnder("save"), "保存");
+  const trHant = translator({ en: { save: "Save" }, "zh-CN": { save: "保存" } }, "system", ["zh-TW"], "en");
+  assert.equal(trHant("save"), "Save");
   assert.equal(interpolate("v{ver} ({n})", { ver: "1.2.0", n: 3 }), "v1.2.0 (3)");
 
   // Single key, Shift combo, Numpad, modifier-only preview, and Esc cancellation
@@ -505,7 +511,8 @@ test("独立 Rust 项目验证窗口、启动、快捷键解析与更新策略",
       assert!(!updater::is_allowed_github_url("https://evil.example.com/a/b"));
       assert_eq!(updater::arch_match_score("App_1.0.0_x86_64.dmg", "x86_64"), Some(3));
       assert_eq!(updater::arch_match_score("App_1.0.0_x86_64.dmg", "aarch64"), None);
-      assert_eq!(updater::clean_release_notes("## What's Changed\\nHi\\n<!-- hidden -->\\nCo-Authored-By: Bot <b@x.y>\\n## New Contributors\\n* @someone\\n\\n## Bug Fixes\\n- Fixed crash\\n\x60\x60\x60md\\n### Downloads\\n- inside fence\\n\x60\x60\x60\\n### Downloads\\n- macOS\\n**Full Changelog**: x\\n"), "Hi\\n\\n## Bug Fixes\\n- Fixed crash\\n\x60\x60\x60md\\n### Downloads\\n- inside fence\\n\x60\x60\x60");
+      assert_eq!(updater::arch_match_score("App_1.0.0_x86.exe", "x86_64"), None);
+      assert_eq!(updater::clean_release_notes("## What's Changed\\nHi\\n<!-- hidden -->\\nCo-Authored-By: Bot <b@x.y>\\n## New Contributors\\n* @someone\\n\\n## Bug Fixes\\n- Fixed crash\\n\x60\x60\x60md\\n<!-- keep -->\\n### Downloads\\n- inside fence\\n\x60\x60\x60\\n### Downloads\\n- macOS\\n**Full Changelog**: x\\n"), "Hi\\n\\n## Bug Fixes\\n- Fixed crash\\n\x60\x60\x60md\\n<!-- keep -->\\n### Downloads\\n- inside fence\\n\x60\x60\x60");
       assert!(updater::is_unsigned_asset_name("App_1.0.0_aarch64-unsigned.dmg"));
       assert!(!updater::is_unsigned_asset_name("App_1.0.0_aarch64.dmg"));
       assert_eq!(
@@ -513,8 +520,8 @@ test("独立 Rust 项目验证窗口、启动、快捷键解析与更新策略",
         "### v0.3.0\\n- Two\\n- Shared\\n\\n### v0.2.0\\n- One"
       );
       assert_eq!(
-        updater::extract_notes_from_release_html(r#"<div class='markdown-body'><h3>Notes</h3><ul><li>Fast <code>sync</code></li><li>Clean UI</li></ul></div>"#),
-        "### Notes\\n- Fast \x60sync\x60\\n- Clean UI"
+        updater::extract_notes_from_release_html(r#"<script>const x = "markdown-body";</script><!-- markdown-body --><div class='markdown-body'><h3>Notes</h3><ul><li>Fast <code>sync</code></li><li>Clean &amp;lt;UI&amp;gt; &#65;</li></ul></div>"#),
+        "### Notes\\n- Fast \x60sync\x60\\n- Clean &lt;UI&gt; A"
       );
       assert_eq!(updater::install(b"bad", |_| Err("invalid"), |_| panic!()), Err("invalid"));
       assert_eq!(updater::install(b"ok", |_| Ok(()), |_| Err("failed")), Err("failed"));
@@ -995,11 +1002,18 @@ test("latest 仅允许严格高于公开稳定版的新稳定版本", () => {
   assert.equal(computeMakeLatest({ version, prerelease: true }), false);
 });
 
-function publishFixture(t, { lookup = 404, releases = [], remoteSha = sha, changeAssets = assets => assets } = {}) {
+function publishFixture(t, { lookup = 404, releases = [], remoteSha = sha, changeAssets = assets => assets, corruptSums = false } = {}) {
   const { dest: dir } = fixture(t);
   mkdirSync(dir);
+  writeFileSync(join(dir, exe), exe);
+  writeFileSync(join(dir, "release-notes.md"), "notes");
+  writeFileSync(join(dir, "SHA256SUMS.txt"), `${corruptSums ? "0".repeat(64) : sha256(exe)}  ${exe}\n`);
+  writeFileSync(join(dir, "latest.json"), JSON.stringify({
+    schema_version: 1, version, tag,
+    platforms: { "windows-x86_64": { url: `https://github.com/${repo}/releases/download/${tag}/${exe}`, sha256: sha256(exe), size: Buffer.byteLength(exe) } },
+  }));
   const names = ["SHA256SUMS.txt", exe, "latest.json"];
-  for (const name of [...names, "release-notes.md"]) writeFileSync(join(dir, name), name);
+  const fileBytes = name => readFileSync(join(dir, name));
   const calls = [];
   const ghExec = args => {
     const [cmd, action] = args;
@@ -1030,7 +1044,7 @@ function publishFixture(t, { lookup = 404, releases = [], remoteSha = sha, chang
       case "view":
         assert.deepEqual(args.slice(5), ["--json", "assets"]);
         return JSON.stringify({ assets: changeAssets(names.map(name => ({
-          name, state: "uploaded", size: Buffer.byteLength(name), digest: "sha256:" + sha256(name),
+          name, state: "uploaded", size: fileBytes(name).length, digest: "sha256:" + sha256(fileBytes(name)),
         }))) });
       case "edit":
         assert.deepEqual(args.slice(5), ["--draft=false", "--latest=true"]);
@@ -1323,4 +1337,53 @@ test("示例权限、紧凑顶栏与无拟物化约束", () => {
     const matches = demoJs.match(new RegExp(`\\b${k}\\s*:`, "g")) || [];
     assert(matches.length >= 2, `demo/web/app.js 缺少中英翻译键: ${k}`);
   }
+});
+
+test("配置前置校验、清单一致性、稳定 build-tools 选择、透明 DIB 拦截与兼容回退", async t => {
+  const { root, kit } = fixture(t);
+  const { pubB64 } = makeKeypair();
+  const cfgPath = join(root, "release.config.json");
+  const cfg = JSON.parse(readFileSync(join(kit, "templates/release.config.json"), "utf8"));
+  writeFileSync(cfgPath, JSON.stringify(cfg));
+  const runValidate = () => spawnSync(process.execPath, [join(kit, "assets/release-pack.mjs"), "--validate-config", "--config", cfgPath], { encoding: "utf8" });
+  assert.notEqual(runValidate().status, 0);
+  const optCfg = { ...cfg, minisign: "optional" };
+  writeFileSync(cfgPath, JSON.stringify(optCfg));
+  assert.notEqual(runValidate().status, 0, "optional 声明悬挂 pubkeyPath 也应失败");
+  mkdirSync(join(root, "src-tauri"), { recursive: true });
+  writeFileSync(join(root, "src-tauri/update.key.pub"), pubB64 + "\n");
+  writeFileSync(cfgPath, JSON.stringify(cfg));
+  const okVal = runValidate();
+  assert.equal(okVal.status, 0, okVal.stderr);
+  assert.equal(JSON.parse(okVal.stdout).minisign, "required");
+
+  const badSums = publishFixture(t, { corruptSums: true });
+  await assert.rejects(badSums.publish(), /SHA256SUMS\.txt mismatch/);
+  assert.deepEqual(badSums.calls, ["verify-remote-tag", "--include", "--paginate"]);
+
+  const failedUpload = publishFixture(t, { changeAssets: assets => assets.slice(1) });
+  await assert.rejects(failedUpload.publish(), /gh release delete v1\.2\.3 --repo Example\/App --yes/);
+
+  const sdkDir = mkdtempSync(join(realpathSync(tmpdir()), "kit-sdk-pre-"));
+  t.after(() => rmSync(sdkDir, { recursive: true, force: true }));
+  for (const ver of ["36.1.0", "37.0.0-rc1"]) {
+    mkdirSync(join(sdkDir, "build-tools", ver), { recursive: true });
+    writeFileSync(join(sdkDir, "build-tools", ver, "apksigner"), "");
+  }
+  assert.equal(findAndroidTool("apksigner", { ANDROID_HOME: sdkDir }), join(sdkDir, "build-tools", "36.1.0", "apksigner"));
+
+  const icoBuf = Buffer.from(readFileSync(join(import.meta.dirname, "demo/icons/icon.ico")));
+  const f0Off = icoBuf.readUInt32LE(6 + 12);
+  const f0Header = icoBuf.readUInt32LE(f0Off);
+  icoBuf.fill(0, f0Off + f0Header, f0Off + f0Header + 16 * 16 * 4);
+  assert.throws(() => inspectIcoBuffer(icoBuf), /completely transparent/);
+
+  const theme = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/theme.css"), "utf8");
+  assert(theme.includes("@supports not (color: light-dark("));
+  const metaWf = readFileSync(join(import.meta.dirname, ".github/workflows/release-meta.yml"), "utf8");
+  assert(metaWf.includes("--validate-config"));
+  const pubCheck = spawnSync(process.execPath, [join(import.meta.dirname, ".agents/skills/tauri-kit/templates/check-public.mjs")], {
+    cwd: import.meta.dirname, encoding: "utf8",
+  });
+  assert.equal(pubCheck.status, 0, pubCheck.stderr + pubCheck.stdout);
 });

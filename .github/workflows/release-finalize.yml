@@ -126,7 +126,7 @@ jobs:
               mv "$entry" dist-release/
             fi
           done
-          mode="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).minisign)' "repo/${CONFIG_PATH}")"
+          mode="$(node _tauri-kit/.agents/skills/tauri-kit/assets/release-pack.mjs --validate-config --config "repo/${CONFIG_PATH}" --tag "$TAG" --version "$VERSION" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.minisign);')"
           skip_flag=()
           require_sig="true"
           if [[ "$mode" == "optional" && "$HAS_KEY" != "true" ]]; then

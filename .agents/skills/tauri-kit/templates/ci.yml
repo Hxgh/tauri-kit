@@ -52,13 +52,25 @@ jobs:
       # If syncing scripts locally or pinning a kit checkout, verify kit records and icons:
       # - run: node "$KIT_DIR/scripts/sync.mjs" check "$PWD/src-tauri/src/kit" --tracked --require-current
       # - run: node "$KIT_DIR/scripts/check-icon.mjs" src-tauri/icons/icon.ico
+      # When pinning a kit checkout, prefer:
+      # - run: node "$KIT_DIR/assets/release-pack.mjs" --validate-config --config release.config.json
       - name: Validate release.config.json
         run: |
           node --input-type=module -e '
-            import { readFileSync } from "node:fs";
+            import { existsSync, readFileSync } from "node:fs";
             const cfg = JSON.parse(readFileSync("release.config.json", "utf8"));
-            if (cfg.schema_version !== 1 || !cfg.slug || !Array.isArray(cfg.artifacts) || !cfg.artifacts.length) {
+            if (
+              cfg.schema_version !== 1 || !cfg.slug ||
+              !["optional", "required"].includes(cfg.minisign) ||
+              !Array.isArray(cfg.artifacts) || !cfg.artifacts.length
+            ) {
               throw new Error("Invalid release.config.json");
+            }
+            if (cfg.minisign === "required" && (!cfg.pubkeyPath || !existsSync(cfg.pubkeyPath))) {
+              throw new Error("Missing pubkeyPath for minisign=required");
+            }
+            if (cfg.pubkeyPath !== undefined && (!cfg.pubkeyPath || !existsSync(cfg.pubkeyPath))) {
+              throw new Error("Declared pubkeyPath does not exist: " + cfg.pubkeyPath);
             }
           '
 

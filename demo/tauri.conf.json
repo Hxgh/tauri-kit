@@ -6,7 +6,7 @@
   "app": {
     "withGlobalTauri": true,
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'",
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'none'; object-src 'none'",
       "capabilities": [
         {
           "identifier": "main-capability",
@@ -42,5 +42,10 @@
         "visible": false
       }
     ]
+  },
+  "bundle": {
+    "macOS": {
+      "minimumSystemVersion": "15.0"
+    }
   }
 }

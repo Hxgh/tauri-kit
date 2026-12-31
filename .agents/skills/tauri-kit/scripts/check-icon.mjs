@@ -290,6 +290,19 @@ export function inspectIcoBuffer(buf, expectedSizes = EXPECTED_ICO_SIZES, option
           `Frame #${i} (${expected}x${expected}) DIB must be 32-bit (planes=1, bpp=32), got planes=${biPlanes}, bpp=${biBitCount}`
         );
       }
+      const pixelBytes = expected * expected * 4;
+      if (headerSize + pixelBytes > payload.length) {
+        throw new Error(
+          `Frame #${i} (${expected}x${expected}) DIB pixel buffer truncated`
+        );
+      }
+      let hasVisible = false;
+      for (let p = headerSize + 3; p < headerSize + pixelBytes; p += 4) {
+        if (payload[p] > 0) { hasVisible = true; break; }
+      }
+      if (!hasVisible) {
+        throw new Error(`Frame #${i} (${expected}x${expected}) DIB frame is completely transparent`);
+      }
       format = "DIB";
       bitDepth = biBitCount;
     }

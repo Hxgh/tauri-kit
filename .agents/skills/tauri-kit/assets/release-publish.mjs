@@ -1,9 +1,34 @@
 import { createHash } from "node:crypto";
-import { createReadStream, lstatSync, readdirSync, realpathSync } from "node:fs";
+import { createReadStream, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { command, computeMakeLatest, listReleases, parseSemver, verifyRemoteTag } from "./release-meta.mjs";
+
+function verifyManifestConsistency(dir, expected) {
+  const sumLines = readFileSync(resolve(dir, "SHA256SUMS.txt"), "utf8").trimEnd().split(/\r?\n/).filter(Boolean);
+  const sums = new Map();
+  for (const line of sumLines) {
+    const match = /^([a-f0-9]{64})  ([a-zA-Z0-9][\w.+-]*)$/i.exec(line);
+    if (!match || sums.has(match[2])) throw Error("Invalid SHA256SUMS.txt line: " + line);
+    const want = expected.get(match[2]);
+    if (!want || want.digest !== "sha256:" + match[1].toLowerCase())
+      throw Error("SHA256SUMS.txt mismatch for " + match[2]);
+    sums.set(match[2], match[1].toLowerCase());
+  }
+  const manifest = JSON.parse(readFileSync(resolve(dir, "latest.json"), "utf8"));
+  if (!manifest || typeof manifest !== "object" || !manifest.platforms || typeof manifest.platforms !== "object")
+    throw Error("Invalid latest.json manifest");
+  for (const group of [manifest.platforms, manifest.android ?? {}]) {
+    for (const [key, entry] of Object.entries(group)) {
+      const name = String(entry?.url ?? "").split("/").at(-1);
+      const want = expected.get(name);
+      if (!want || !sums.has(name) || entry.size !== want.size ||
+          "sha256:" + String(entry.sha256 ?? "").toLowerCase() !== want.digest)
+        throw Error("latest.json mismatch for " + key);
+    }
+  }
+}
 
 async function collectAssets(dir) {
   const files = readdirSync(dir).sort();
@@ -25,6 +50,7 @@ async function collectAssets(dir) {
     }
     expected.set(name, { size, digest: "sha256:" + sha.digest("hex") });
   }
+  verifyManifestConsistency(dir, expected);
   return { names: uploadNames, expected };
 }
 
@@ -77,11 +103,17 @@ export async function publishRelease({
   const release = (action, ...args) => ghExec(["release", action, tag, "--repo", repo, ...args]);
   await release("create", "--draft", "--verify-tag", "--title", tag,
     "--notes-file", resolve(dir, "release-notes.md"), "--prerelease=" + parsed.prerelease);
-  await release("upload", ...names.map(name => resolve(dir, name)));
-  const { assets } = JSON.parse(await release("view", "--json", "assets"));
-  verifyUploadedAssets(expected, assets);
-  await verifyRemoteTag(tag, sha, repo, ghExec);
-  await release("edit", "--draft=false", "--latest=" + make_latest);
+  try {
+    await release("upload", ...names.map(name => resolve(dir, name)));
+    const { assets } = JSON.parse(await release("view", "--json", "assets"));
+    verifyUploadedAssets(expected, assets);
+    await verifyRemoteTag(tag, sha, repo, ghExec);
+    await release("edit", "--draft=false", "--latest=" + make_latest);
+  } catch (error) {
+    const cleanup = `gh release delete ${tag} --repo ${repo} --yes`;
+    const msg = error instanceof Error ? error.message : String(error);
+    throw Error(`${msg} (draft ${tag} may remain; clean up with: ${cleanup})`, { cause: error });
+  }
   return { tag, make_latest, assets: names };
 }
 
