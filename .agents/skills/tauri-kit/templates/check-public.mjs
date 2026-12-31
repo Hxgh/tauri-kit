@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { lstatSync, readFileSync, readdirSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -12,6 +12,7 @@ const FORBIDDEN_FILES = new Set([
 ]);
 const FORBIDDEN_SUFFIXES = [".key", ".p12", ".pfx", ".keystore", ".jks", ".mobileprovision"];
 const FORBIDDEN_DIRS = new Set([".pnpm-store", "node_modules", "target"]);
+const ALLOWED_SYMLINKS = new Map([["CLAUDE.md", "AGENTS.md"]]);
 const BINARY_EXT = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".icns", ".pdf", ".woff", ".woff2", ".ttf", ".otf", ".zip", ".gz", ".dmg", ".exe", ".msi", ".apk", ".so", ".dylib", ".dll", ".wasm"]);
 
 // Build sensitive patterns dynamically so this script does not self-match literal regex checks.
@@ -33,7 +34,7 @@ function listTreeFiles(rootDir, base = rootDir, out = []) {
         continue;
       }
       listTreeFiles(rootDir, full, out);
-    } else if (entry.isFile()) {
+    } else if (entry.isFile() || entry.isSymbolicLink()) {
       out.push({ full, rel: relative(rootDir, full), isDir: false });
     }
   }
@@ -65,7 +66,14 @@ for (const entry of entries) {
     continue;
   }
   const info = lstatSync(entry.full, { throwIfNoEntry: false });
-  if (!info || !info.isFile()) continue;
+  if (!info) continue;
+  if (info.isSymbolicLink()) {
+    const target = readlinkSync(entry.full).replace(/\\/g, "/").replace(/\/+$/, "");
+    if (ALLOWED_SYMLINKS.get(entry.rel.replace(/\\/g, "/")) === target) continue;
+    problems.push(`Disallowed symlink included: ${entry.rel}`);
+    continue;
+  }
+  if (!info.isFile()) continue;
   const dot = name.lastIndexOf(".");
   if (dot >= 0 && BINARY_EXT.has(name.slice(dot).toLowerCase())) continue;
   const buf = readFileSync(entry.full);

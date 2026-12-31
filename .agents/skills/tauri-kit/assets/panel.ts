@@ -163,7 +163,7 @@ export function formatShortcutParts(shortcut: string | null | undefined, isMac =
   if (!raw) return [];
   return raw.split("+").map(s => s.trim()).filter(Boolean).map(token => {
     const u = token.toUpperCase();
-    if (u === "COMMANDORCONTROL" || u === "CMDORCTRL" || u === "COMMANDORCTRL" || u === "CMDORCONTROL") {
+    if (u === "COMMANDORCONTROL" || u === "CMDORCTRL") {
       return isMac ? "⌘" : "Ctrl";
     }
     if (u === "SUPER" || u === "COMMAND" || u === "CMD" || u === "META") return isMac ? "⌘" : "Win";
@@ -815,8 +815,9 @@ export function renderReleaseNotes(container: HTMLElement, raw: string | null | 
     }
   };
   let list: HTMLUListElement | HTMLOListElement | null = null;
+  let listKind: "ul" | "ol" | null = null;
   let codeLines: string[] | null = null;
-  const flushList = () => { if (list) { container.append(list); list = null; } };
+  const flushList = () => { if (list) { container.append(list); list = null; listKind = null; } };
   const flushCode = () => {
     if (codeLines === null) return;
     const pre = document.createElement("pre");
@@ -849,7 +850,7 @@ export function renderReleaseNotes(container: HTMLElement, raw: string | null | 
     }
     const ul = t.match(/^[-*]\s+(.+)$/);
     if (ul?.[1]) {
-      if (!(list instanceof HTMLUListElement)) { flushList(); list = document.createElement("ul"); }
+      if (listKind !== "ul") { flushList(); list = document.createElement("ul"); listKind = "ul"; }
       const li = document.createElement("li");
       appendInline(li, ul[1]);
       list.append(li);
@@ -857,7 +858,7 @@ export function renderReleaseNotes(container: HTMLElement, raw: string | null | 
     }
     const ol = t.match(/^\d+[.)]\s+(.+)$/);
     if (ol?.[1]) {
-      if (!(list instanceof HTMLOListElement)) { flushList(); list = document.createElement("ol"); }
+      if (listKind !== "ol") { flushList(); list = document.createElement("ol"); listKind = "ol"; }
       const li = document.createElement("li");
       appendInline(li, ol[1]);
       list.append(li);

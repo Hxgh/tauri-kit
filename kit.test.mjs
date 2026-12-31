@@ -1382,6 +1382,19 @@ test("配置前置校验、清单一致性、稳定 build-tools 选择、透明 
   assert(theme.includes("@supports not (color: light-dark("));
   const panelSrc = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/panel.ts"), "utf8");
   assert(panelSrc.includes("Array.from(rec.addedNodes)") && panelSrc.includes("Array.from(rec.removedNodes)"));
+  assert(!panelSrc.includes("instanceof HTMLUListElement") && !panelSrc.includes("instanceof HTMLOListElement"));
+  assert(!panelSrc.includes("COMMANDORCTRL"));
+  const { renderReleaseNotes } = await import(pathToFileURL(join(kit, "assets/panel.ts")));
+  const prevDoc = globalThis.document;
+  try {
+    const tags = [];
+    const el = name => { tags.push(name); return { textContent: "", replaceChildren() {}, append() {} }; };
+    globalThis.document = { createElement: el, createTextNode: s => s };
+    renderReleaseNotes(el("div"), "### H\n- a\n- b\n1. c\n```\ncode\n```\n**bold**", "");
+    assert.deepEqual(tags, ["div", "h3", "ul", "li", "li", "ol", "li", "pre", "code", "p", "strong"]);
+  } finally {
+    globalThis.document = prevDoc;
+  }
   const metaWf = readFileSync(join(import.meta.dirname, ".github/workflows/release-meta.yml"), "utf8");
   assert(metaWf.includes("--validate-config"));
   const pubCheck = spawnSync(process.execPath, [join(import.meta.dirname, ".agents/skills/tauri-kit/templates/check-public.mjs")], {
