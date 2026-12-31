@@ -212,7 +212,7 @@ test("Web 端偏好、国际化、快捷键录制与格式化", async t => {
   sync(0, "apply", "settings", "i18n", "panel");
   const { preferences, resolveHeaderStyle } = await import(pathToFileURL(join(dest, "settings.ts")));
   const { translator, interpolate } = await import(pathToFileURL(join(dest, "i18n.ts")));
-  const { keyboardEventToShortcut, formatShortcutParts, formatShortcutReadable, formatBytes, formatVersionTransition, formatUpdateProgress, bindDialogBackdropClose, describeUpdateTrigger, isActionableUpdateState, shouldAutoCloseUpdateModal, getUpdatePercent, shouldRecheckUpdate, hardenDesktop, startUpdateLifecycle } = await import(pathToFileURL(join(dest, "panel.ts")));
+  const { keyboardEventToShortcut, formatShortcutParts, formatShortcutReadable, formatBytes, formatVersionTransition, formatUpdateProgress, formatUpdateTrustLine, createAutoInstallTracker, bindDialogBackdropClose, describeUpdateTrigger, isActionableUpdateState, shouldAutoCloseUpdateModal, getUpdatePercent, shouldRecheckUpdate, hardenDesktop, startUpdateLifecycle } = await import(pathToFileURL(join(dest, "panel.ts")));
 
   const p = preferences({ theme: "bad", scale: 999, favorite: 42 }, ["en"]);
   assert.deepEqual(p, { theme: "system", language: "system", scale: 999, favorite: 42 });
@@ -341,6 +341,19 @@ test("Web 端偏好、国际化、快捷键录制与格式化", async t => {
   assert.equal(shouldRecheckUpdate(0, 1000, 500), true);
   assert.equal(shouldRecheckUpdate(800, 1000, 500), false);
   assert.equal(shouldRecheckUpdate(500, 1000, 500), true);
+  assert.equal(formatUpdateTrustLine({ license: "MIT", minisign: "required", locale: "zh-CN" }), "MIT 开源 · SHA-256 · Minisign 验签");
+  assert.equal(formatUpdateTrustLine({ license: "MIT", minisign: "optional", locale: "en" }), "MIT open source · SHA-256 · Optional Minisign");
+  const auto = createAutoInstallTracker();
+  assert.equal(auto.shouldTriggerInstall({ status: "ready" }), false);
+  auto.arm();
+  assert.equal(auto.shouldTriggerInstall({ status: "downloading" }), false);
+  assert.equal(auto.isArmed(), true);
+  assert.equal(auto.shouldTriggerInstall({ status: "ready" }), true);
+  assert.equal(auto.shouldTriggerInstall({ status: "ready" }), false);
+  auto.arm();
+  assert.equal(auto.shouldTriggerInstall({ status: "paused" }), false);
+  assert.equal(auto.isArmed(), false);
+  assert.equal(auto.shouldTriggerInstall({ status: "ready" }), false);
   assert.equal(typeof hardenDesktop(), "function");
 
   // Mock DOM globals to test hardenDesktop({ allow }) and startUpdateLifecycle

@@ -9,7 +9,9 @@ import {
   formatBytes,
   formatShortDate,
   formatUpdateProgress,
+  formatUpdateTrustLine,
   formatVersionTransition,
+  createAutoInstallTracker,
   bindDialogBackdropClose,
   renderReleaseNotes,
   describeUpdateTrigger,
@@ -99,7 +101,7 @@ const messages = {
     restartNotice: "更新包已安装完成，请重新启动应用以切换到新版本。",
     errorHead: "更新遇到问题",
     lastCheckedNever: "尚未检查更新",
-    availableAction: "立即更新",
+    availableAction: "立即更新并重启",
     later: "稍后再说",
     pause: "暂停",
     resume: "继续下载",
@@ -187,7 +189,7 @@ const messages = {
     restartNotice: "The update has been installed. Restart the app to finish switching to the new version.",
     errorHead: "Update error",
     lastCheckedNever: "Never checked",
-    availableAction: "Update Now",
+    availableAction: "Update & Restart",
     later: "Later",
     pause: "Pause",
     resume: "Resume",
@@ -219,6 +221,7 @@ let recording = false;
 let recordingBlurCleanup = null;
 let shortcutFeedback = null;
 let toastTimer = 0;
+const autoInstall = createAutoInstallTracker();
 
 function systemLocales() {
   return [...(navigator.languages ?? []), navigator.language].filter(Boolean);
@@ -514,14 +517,20 @@ function renderUpdateModal() {
     titleEl.textContent = t("availableHead");
     badgeEl.textContent = versionLabel(u.version);
     badgeEl.hidden = false;
-    metaEl.textContent = [formatShortDate(u.pub_date), formatBytes(u.total)].filter(Boolean).join(" · ");
+    metaEl.textContent = [formatShortDate(u.pub_date), formatBytes(u.total), formatUpdateTrustLine({ license: "MIT", minisign: "optional", locale: activeLocale() })].filter(Boolean).join(" · ");
     const notes = document.createElement("div");
     notes.className = "kit-notes";
     renderReleaseNotes(notes, u.notes, t("noNotes"));
     bodyEl.append(notes);
     actionsEl.append(
       makeBtn(t("later"), "", () => el("updateModal").close()),
-      makeBtn(t("availableAction"), "primary", () => void invoke("download_update").catch(e => showToast(String(e)))),
+      makeBtn(t("availableAction"), "primary", () => {
+        autoInstall.arm();
+        void invoke("download_update").catch(e => {
+          autoInstall.disarm();
+          showToast(String(e));
+        });
+      }),
     );
     return;
   }
@@ -553,10 +562,16 @@ function renderUpdateModal() {
     box.append(meta, track);
     bodyEl.append(box);
     actionsEl.append(
-      makeBtn(t("cancel"), "ghost", () => void invoke("cancel_update")),
+      makeBtn(t("cancel"), "ghost", () => {
+        autoInstall.disarm();
+        void invoke("cancel_update");
+      }),
       isPaused
         ? makeBtn(t("resume"), "primary", () => void invoke("download_update"))
-        : makeBtn(t("pause"), "", () => void invoke("pause_update")),
+        : makeBtn(t("pause"), "", () => {
+          autoInstall.disarm();
+          void invoke("pause_update");
+        }),
     );
     return;
   }
@@ -565,7 +580,7 @@ function renderUpdateModal() {
     titleEl.textContent = t("readyHead");
     badgeEl.textContent = versionLabel(u.version);
     badgeEl.hidden = false;
-    metaEl.textContent = [formatShortDate(u.pub_date), formatBytes(u.size)].filter(Boolean).join(" · ");
+    metaEl.textContent = [formatShortDate(u.pub_date), formatBytes(u.size), formatUpdateTrustLine({ license: "MIT", minisign: "optional", locale: activeLocale() })].filter(Boolean).join(" · ");
     const warn = document.createElement("div");
     warn.className = "kit-notice";
     warn.dataset.tone = "warn";
@@ -942,6 +957,9 @@ const stopUpdateLifecycle = startUpdateLifecycle({
     }
     backend.update = payload;
     renderUpdateState();
+    if (autoInstall.shouldTriggerInstall(payload)) {
+      void invoke("install_update").catch(e => showToast(String(e)));
+    }
   },
 });
 

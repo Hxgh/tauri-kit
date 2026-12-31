@@ -31,7 +31,7 @@ pub struct StoredPrefs {
 }
 
 fn default_lang() -> String {
-    "zh".to_owned()
+    "en".to_owned()
 }
 
 fn default_header() -> String {

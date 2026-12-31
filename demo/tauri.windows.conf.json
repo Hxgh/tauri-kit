@@ -8,5 +8,13 @@
         "hiddenTitle": false
       }
     ]
+  },
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false
+      }
+    }
   }
 }
