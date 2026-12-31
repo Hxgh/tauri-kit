@@ -12,7 +12,10 @@ const FORBIDDEN_FILES = new Set([
 ]);
 const FORBIDDEN_SUFFIXES = [".key", ".p12", ".pfx", ".keystore", ".jks", ".mobileprovision"];
 const FORBIDDEN_DIRS = new Set([".pnpm-store", "node_modules", "target"]);
-const ALLOWED_SYMLINKS = new Map([["CLAUDE.md", "AGENTS.md"]]);
+const ALLOWED_SYMLINKS = new Map([
+  ["CLAUDE.md", "AGENTS.md"],
+  [".claude/skills", "../.agents/skills"],
+]);
 const BINARY_EXT = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".icns", ".pdf", ".woff", ".woff2", ".ttf", ".otf", ".zip", ".gz", ".dmg", ".exe", ".msi", ".apk", ".so", ".dylib", ".dll", ".wasm"]);
 
 // Build sensitive patterns dynamically so this script does not self-match literal regex checks.
