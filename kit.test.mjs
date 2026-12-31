@@ -1214,6 +1214,12 @@ test("示例权限、紧凑顶栏与无拟物化约束", () => {
   const css = readFileSync(join(import.meta.dirname, ".agents/skills/tauri-kit/assets/layout.css"), "utf8");
   assert(css.includes(":not(.kit-update-ring)"));
   assert(css.includes(".kit-icon-btn.ghost"));
+  assert(css.includes('[aria-pressed="true"]'));
+  assert(css.includes("transform 100ms var(--kit-ease)"));
+  assert(css.includes(':root[data-header="compact"] .kit-bar-sep { height: 14px; }'));
+  assert(css.includes(':root[data-header="compact"] .kit-win-controls::before { height: 14px; }'));
+  assert(css.includes(':root[data-header="compact"] .kit-brand { gap: 6px; }'));
+  assert(css.includes(':root[data-header="compact"] .kit-brand strong { font-size: 13px; font-weight: 600; }'));
   assert(css.includes(":not(.solid)"));
   assert(css.includes("user-select: none"));
   assert(!/gradient\(|backdrop-filter|inset\s+\d|box-shadow/i.test(css));
