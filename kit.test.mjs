@@ -460,6 +460,9 @@ test("独立 Rust 项目验证窗口、启动、快捷键解析与更新策略",
       assert_eq!(close(false, false, true), Close::DestroyWindow);
       assert_eq!(close(true, true, true), Close::Quit);
       assert!(!show_on_launch(true, true, false));
+      assert!(show_on_launch(true, false, false));
+      assert!(show_on_launch(false, true, false));
+      assert!(show_on_launch(false, false, false));
       assert!(show_on_launch(true, true, true));
       let mut saved_login = false;
       assert!(lifecycle::set_login(&mut saved_login, true, |_| Err("denied")).is_err());

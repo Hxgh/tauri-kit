@@ -58,7 +58,8 @@ const messages = {
     closeTrayDesc: "关闭窗口后释放 WebView 界面内存，点击托盘或按下快捷键随时重建窗口。",
     closeQuitDesc: "关闭主窗口时直接退出后台服务与整个应用。",
     autostart: "登录时自动启动",
-    autostartDesc: "仅允许已安装位置应用注册系统启动项，以 --autostart 方式静默启动。",
+    autostartDescTray: "登录后静默启动到托盘。",
+    autostartDescWindow: "当前关闭了托盘，登录后将直接打开主窗口。",
     autostartBlocked: "当前从开发构建或只读镜像运行，已拦截自启写入。",
     autostartActive: "开机自启已启用",
     autostartOff: "开机自启未启用",
@@ -146,7 +147,8 @@ const messages = {
     closeTrayDesc: "Destroys WebView memory when closing; reopen quickly via tray icon or global shortcut.",
     closeQuitDesc: "Exits the entire application cleanly when closing the main window.",
     autostart: "Launch at login",
-    autostartDesc: "Only installed builds can register --autostart; blocks target/, /Volumes/, and AppTranslocation.",
+    autostartDescTray: "Starts silently in the tray after you sign in.",
+    autostartDescWindow: "Tray is off, so the main window opens after you sign in.",
     autostartBlocked: "Running from dev target or mounted volume; autostart write blocked.",
     autostartActive: "Launch at login enabled",
     autostartOff: "Launch at login off",
@@ -314,7 +316,7 @@ function renderBackend() {
 
   el("login").checked = backend.login;
   el("login").disabled = !backend.autostart_supported;
-  el("loginDesc").textContent = backend.autostart_supported ? t("autostartDesc") : t("autostartBlocked");
+  el("loginDesc").textContent = backend.autostart_supported ? (backend.tray ? t("autostartDescTray") : t("autostartDescWindow")) : t("autostartBlocked");
   el("loginVal").textContent = backend.autostart_supported
     ? (backend.login ? t("autostartActive") : t("autostartOff"))
     : t("autostartBlocked");
