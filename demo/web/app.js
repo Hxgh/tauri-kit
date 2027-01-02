@@ -14,7 +14,7 @@ import {
   createAutoInstallTracker,
   bindDialogBackdropClose,
   renderReleaseNotes,
-  describeUpdateTrigger,
+  applyUpdateTrigger,
   isActionableUpdateState,
   shouldAutoCloseUpdateModal,
   startUpdateLifecycle,
@@ -362,21 +362,12 @@ function renderBackend() {
 function renderUpdateState() {
   const u = backend?.update ?? { status: "idle" };
   const btn = el("updateTrigger");
-  const ringSvg = el("updateRingSvg");
-  const ringFill = el("updateRingFill");
-  const dot = el("updateDot");
-  const trig = describeUpdateTrigger(u);
-
-  btn.hidden = !trig.visible;
-  btn.classList.toggle("is-ready", trig.tone === "ready" || trig.tone === "restart_required");
-  btn.classList.toggle("is-error", trig.tone === "error");
-  btn.classList.toggle("is-paused", trig.tone === "paused");
-  btn.classList.toggle("is-indeterminate", trig.tone === "downloading" && trig.spinning);
-  btn.classList.toggle("is-installing", trig.tone === "installing");
-  ringSvg.hidden = !trig.showRing;
-  ringFill.setAttribute("stroke-dasharray", trig.ringDasharray);
-  ringFill.style.strokeDashoffset = trig.spinning ? "" : String(trig.ringOffset);
-  dot.hidden = !trig.showDot;
+  const trig = applyUpdateTrigger({
+    button: btn,
+    ring: el("updateRingSvg"),
+    ringFill: el("updateRingFill"),
+    dot: el("updateDot"),
+  }, u);
 
   if (u.status === "up_to_date") backend.current_version = u.current;
   const currentVersion = backend ? `v${backend.current_version}` : "";

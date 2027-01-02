@@ -212,7 +212,7 @@ test("Web 端偏好、国际化、快捷键录制与格式化", async t => {
   sync(0, "apply", "settings", "i18n", "panel");
   const { preferences, resolveHeaderStyle } = await import(pathToFileURL(join(dest, "settings.ts")));
   const { translator, interpolate } = await import(pathToFileURL(join(dest, "i18n.ts")));
-  const { keyboardEventToShortcut, formatShortcutParts, formatShortcutReadable, formatBytes, formatVersionTransition, formatUpdateProgress, formatUpdateTrustLine, createAutoInstallTracker, bindDialogBackdropClose, describeUpdateTrigger, isActionableUpdateState, shouldAutoCloseUpdateModal, getUpdatePercent, shouldRecheckUpdate, hardenDesktop, startUpdateLifecycle } = await import(pathToFileURL(join(dest, "panel.ts")));
+  const { keyboardEventToShortcut, formatShortcutParts, formatShortcutReadable, formatBytes, formatVersionTransition, formatUpdateProgress, formatUpdateTrustLine, createAutoInstallTracker, bindDialogBackdropClose, describeUpdateTrigger, getUpdateTriggerClasses, applyUpdateTrigger, isActionableUpdateState, shouldAutoCloseUpdateModal, getUpdatePercent, shouldRecheckUpdate, hardenDesktop, startUpdateLifecycle } = await import(pathToFileURL(join(dest, "panel.ts")));
 
   const p = preferences({ theme: "bad", scale: 999, favorite: 42 }, ["en"]);
   assert.deepEqual(p, { theme: "system", language: "system", scale: 999, favorite: 42 });
@@ -337,6 +337,53 @@ test("Web 端偏好、国际化、快捷键录制与格式化", async t => {
   assert.equal(errTrig.showDot, true);
   assert.equal(errTrig.showRing, false);
   assert.equal(describeUpdateTrigger({ status: "error", stage: "check" }).visible, false);
+
+  assert.deepEqual(getUpdateTriggerClasses(describeUpdateTrigger({ status: "idle" })), []);
+  assert.deepEqual(getUpdateTriggerClasses(describeUpdateTrigger({ status: "available" })), ["is-available"]);
+  assert.deepEqual(getUpdateTriggerClasses(dlHalf), ["is-downloading", "has-ring"]);
+  assert.deepEqual(getUpdateTriggerClasses(dlIndet), ["is-downloading", "is-indeterminate", "has-ring"]);
+  assert.deepEqual(getUpdateTriggerClasses(pausedNoTotal), ["is-paused"]);
+  assert.deepEqual(getUpdateTriggerClasses(readyTrig), ["is-ready", "has-ring"]);
+  assert.deepEqual(getUpdateTriggerClasses(instTrig), ["is-installing", "has-ring"]);
+  assert.deepEqual(getUpdateTriggerClasses(errTrig), ["is-error"]);
+
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      toggle(name, force) {
+        if (force) set.add(name);
+        else set.delete(name);
+        return set.has(name);
+      },
+      values: () => [...set].sort(),
+    };
+  };
+  const fakeBtn = { hidden: true, classList: makeClassList() };
+  const ringAttrs = new Map([["hidden", ""]]);
+  const fakeRing = {
+    toggleAttribute(name, force) {
+      if (force) ringAttrs.set(name, "");
+      else ringAttrs.delete(name);
+      return force;
+    },
+  };
+  const fillAttrs = new Map();
+  const fakeFill = {
+    style: { strokeDashoffset: "99" },
+    setAttribute(k, v) { fillAttrs.set(k, v); },
+  };
+  const fakeDot = { hidden: true };
+  applyUpdateTrigger({ button: fakeBtn, ring: fakeRing, ringFill: fakeFill, dot: fakeDot }, { status: "downloading", downloaded: 25, total: 100 });
+  assert.equal(fakeBtn.hidden, false);
+  assert.deepEqual(fakeBtn.classList.values(), ["has-ring", "is-downloading"]);
+  assert.equal(ringAttrs.has("hidden"), false, "SVG ring 应通过 toggleAttribute 移除 hidden");
+  assert.equal(fakeFill.style.strokeDashoffset, "");
+  assert.equal(fillAttrs.get("stroke-dasharray"), "64.403");
+  assert.equal(fakeDot.hidden, true);
+  applyUpdateTrigger({ button: fakeBtn, ring: fakeRing, ringFill: fakeFill, dot: fakeDot }, { status: "error", stage: "download" });
+  assert.deepEqual(fakeBtn.classList.values(), ["is-error"]);
+  assert.equal(ringAttrs.has("hidden"), true);
+  assert.equal(fakeDot.hidden, false);
 
   assert.deepEqual(formatUpdateProgress({ status: "downloading", downloaded: 1024 * 1024, total: 2 * 1024 * 1024, speed_bps: 512 * 1024 }), {
     percent: 50, transferred: "1.0 MB / 2.0 MB", speed: "512 KB/s", detail: "50% · 1.0 MB / 2.0 MB · 512 KB/s",
@@ -1241,6 +1288,10 @@ test("示例权限、紧凑顶栏与无拟物化约束", () => {
   assert(css.includes("user-select: none"));
   assert(!/gradient\(|backdrop-filter|inset\s+\d|box-shadow/i.test(css));
   assert(css.includes("@keyframes kit-ring-spin") && css.includes(".kit-update-btn.is-installing"));
+  assert(css.includes(".kit-bar svg.kit-update-ring") && css.includes(".kit-update-btn.is-available"));
+  assert(css.includes(".kit-update-ring-track { fill: none; stroke: var(--kit-edge);"));
+  assert(css.includes(".kit-update-btn .kit-update-glyph-ready"));
+  assert(css.includes(".has-ring"));
   assert(!css.includes(':root[data-header="compact"] .kit-bar[data-mac] { padding-left'));
   assert(!css.includes(':root:not([data-header="compact"]) .kit-bar[data-mac] { padding-left'));
 
